@@ -14,6 +14,10 @@ CREATE TABLE IF NOT EXISTS session_blocks (
   created_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
   PRIMARY KEY (blocker_session_id, blocked_session_id)
 );
+CREATE TABLE IF NOT EXISTS match_queue (
+  session_id UUID PRIMARY KEY REFERENCES anonymous_sessions(id) ON DELETE CASCADE,
+  queued_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+);
 CREATE TABLE IF NOT EXISTS conversations (
   id UUID PRIMARY KEY,
   participant_one UUID NOT NULL REFERENCES anonymous_sessions(id),

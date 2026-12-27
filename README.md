@@ -63,9 +63,19 @@ npm run dev
 
 Au démarrage, le serveur exécute la migration idempotente des tables (également disponible dans `server/database.sql`).
 
-## Déploiement (Netlify + Render + Supabase)
+## Déploiement 100 % gratuit sans carte bancaire (Netlify + Supabase)
 
-- **Base de données (Supabase)** : créer un projet Supabase et récupérer l'URI PostgreSQL (pooler) dans `DATABASE_URL`.
-- **Backend (Render)** : utiliser `render.yaml` à la racine (`rootDir: server`, `healthCheckPath: /api/health`) et renseigner les variables secrètes dans le dashboard Render.
-- **Frontend (Netlify)** : utiliser `netlify.toml` à la racine (`base = "client"`, `publish = "dist"`) et définir `VITE_API_URL` vers l'URL publique du backend Render.
-- **Évolution multi-instance (Redis/Upstash)** : la présence (`onlineSockets`) et la file d'attente (`queue`) sont en mémoire pour le MVP mono-instance et pourront être déportées vers Redis/Upstash lors de la montée en charge.
+Le projet est configuré pour tourner intégralement sur **Netlify** (frontend + Netlify Functions dans `netlify/functions/api.mjs`) et **Supabase** (PostgreSQL + Supabase Realtime) sans serveur externe :
+
+1. **Supabase** :
+   - Crée un projet Supabase et récupère `DATABASE_URL` (**Project Settings → Database**, URI du pooler).
+   - Récupère `SUPABASE_URL`, `SUPABASE_ANON_KEY` et `SUPABASE_SERVICE_ROLE_KEY` (**Project Settings → API**).
+2. **Netlify** :
+   - Importe le dépôt GitHub sur Netlify ; `netlify.toml` configure automatiquement `client/dist`, `netlify/functions` et la redirection `/api/*`.
+   - Dans **Site configuration → Environment variables**, renseigne :
+     - `DATABASE_URL`, `DATABASE_SSL=true`, `JWT_SECRET` (32+ car.), `ADMIN_PASSWORD` (12+ car.), `CONTACT_PRICE_FCFA=500`, `DATA_RETENTION_DAYS=30`
+     - `SUPABASE_URL`, `SUPABASE_ANON_KEY`, `SUPABASE_SERVICE_ROLE_KEY`
+     - `VITE_SUPABASE_URL` (même valeur que `SUPABASE_URL`), `VITE_SUPABASE_ANON_KEY` (même valeur que `SUPABASE_ANON_KEY`)
+     - `APP_PUBLIC_URL` et `SERVER_PUBLIC_URL` (ton URL Netlify `https://ton-site.netlify.app`)
+     - Laisse `VITE_API_URL` vide pour que `/api/*` pointe directement vers Netlify Functions.
+   - Déploie puis vérifie `https://ton-site.netlify.app/api/health`.

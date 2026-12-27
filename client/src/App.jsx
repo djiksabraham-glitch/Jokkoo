@@ -1,9 +1,13 @@
 import { useEffect, useRef, useState } from 'react';
-import { io } from 'socket.io-client';
+import { createClient } from '@supabase/supabase-js';
 import { motion, AnimatePresence } from 'framer-motion';
 import { MessageCircle, Users, ShieldCheck, Zap, ArrowRight, Sparkles, Send, SkipForward, LogOut, Lock, Heart, X, Flag, Ban, FileText, Sun, Moon, Download } from 'lucide-react';
 
-const API = import.meta.env.VITE_API_URL || 'http://localhost:4000';
+const API = import.meta.env.VITE_API_URL || '';
+const SUPABASE_URL = import.meta.env.VITE_SUPABASE_URL || '';
+const SUPABASE_ANON_KEY = import.meta.env.VITE_SUPABASE_ANON_KEY || '';
+const supabase = SUPABASE_URL && SUPABASE_ANON_KEY ? createClient(SUPABASE_URL, SUPABASE_ANON_KEY) : null;
+
 async function getSession(ageConfirmed = false) {
   let token = sessionStorage.getItem('jokkoo_token');
   let sessionId = sessionStorage.getItem('jokkoo_session_id');
@@ -376,8 +380,9 @@ function Admin({ onClose }) {
   );
 }
 
-function Chat({ socket, onClose, online, waiting }) {
+function Chat({ session, onClose, online, waiting }) {
   const [status,setStatus]=useState('idle');
+  const [roomId,setRoomId]=useState(null);
   const [messages,setMessages]=useState([]);
   const [text,setText]=useState('');
   const [typing,setTyping]=useState(false);
@@ -392,41 +397,190 @@ function Chat({ socket, onClose, online, waiting }) {
   const [payBusy,setPayBusy]=useState(false);
   const [payError,setPayError]=useState('');
   const endRef=useRef(null);
-  useEffect(()=>{
-    const found=()=>{setStatus('chatting');setMessages([]);setShareRequest(null);setContactInput('');setNotice('Une personne a été trouvée. Bonne conversation !');};
-    const waitingMatch=()=>{setStatus('waiting');setMessages([]);setShareRequest(null);setNotice('Recherche d’une personne disponible…');};
-    const ended=({reason})=>{
-      setStatus('idle');setMessages([]);setBlockConfirm(false);setContactModal(false);setShareRequest(null);
-      if (reason==='blocked') setNotice('Interlocuteur bloqué. Vous ne serez plus mis en relation.');
-      else if (reason==='disconnected') setNotice('Ton interlocuteur a quitté la conversation.');
-      else setNotice('Conversation terminée.');
+  const roomChannelRef=useRef(null);
+  const lastTypingSentRef=useRef(0);
+
+  async function authFetch(path, options = {}) {
+    const r = await fetch(`${API}${path}`, {
+      ...options,
+      headers: {
+        ...(options.body ? { 'Content-Type': 'application/json' } : {}),
+        Authorization: `Bearer ${session.token}`,
+        ...(options.headers || {})
+      }
+    });
+    const d = await r.json().catch(() => ({}));
+    if (!r.ok) {
+      if (r.status === 401) {
+        sessionStorage.removeItem('jokkoo_token');
+        sessionStorage.removeItem('jokkoo_session_id');
+      }
+      const err = new Error(d.error || 'Erreur serveur.');
+      err.blocked = d.blocked;
+      throw err;
+    }
+    return d;
+  }
+
+  // Canal personnel Supabase Realtime (match:found, chat:ended, contacts:update, session:banned)
+  useEffect(() => {
+    if (!supabase || !session?.sessionId) return;
+    const userCh = supabase.channel(`jokkoo:user:${session.sessionId}`);
+    userCh
+      .on('broadcast', { event: 'match:found' }, ({ payload }) => {
+        setRoomId(payload.roomId);
+        setStatus('chatting');
+        setMessages([]);
+        setShareRequest(null);
+        setContactInput('');
+        setNotice('Une personne a été trouvée. Bonne conversation !');
+      })
+      .on('broadcast', { event: 'chat:ended' }, ({ payload }) => {
+        setStatus('idle');
+        setRoomId(null);
+        setMessages([]);
+        setBlockConfirm(false);
+        setContactModal(false);
+        setShareRequest(null);
+        if (payload?.reason === 'blocked') setNotice('Interlocuteur bloqué. Vous ne serez plus mis en relation.');
+        else if (payload?.reason === 'disconnected') setNotice('Ton interlocuteur a quitté la conversation.');
+        else setNotice('Conversation terminée.');
+      })
+      .on('broadcast', { event: 'contacts:update' }, ({ payload }) => {
+        setShareRequest(payload);
+        setContactModal(true);
+        if (payload.status === 'declined') setNotice('Échange de contacts refusé. Un éventuel paiement confirmé est crédité sur la session du demandeur.');
+        if (payload.status === 'accepted') setNotice('Consentement mutuel validé : les coordonnées ont été partagées.');
+      })
+      .on('broadcast', { event: 'session:banned' }, () => {
+        setStatus('idle');
+        setRoomId(null);
+        setNotice('Ta session a été suspendue par la modération.');
+      })
+      .subscribe();
+    return () => { supabase.removeChannel(userCh); };
+  }, [session?.sessionId]);
+
+  // Canal de salle Supabase Realtime (messages + typing)
+  useEffect(() => {
+    if (!supabase || !roomId || status !== 'chatting') return;
+    const roomCh = supabase.channel(`jokkoo:room:${roomId}`);
+    roomChannelRef.current = roomCh;
+    roomCh
+      .on('broadcast', { event: 'chat:message' }, ({ payload }) => {
+        setMessages(v => v.some(m => m.id === payload.id) ? v : [...v, payload]);
+      })
+      .on('broadcast', { event: 'typing' }, ({ payload }) => {
+        if (payload?.sender !== session.sessionId) {
+          setTyping(true);
+          setTimeout(() => setTyping(false), 1600);
+        }
+      })
+      .subscribe();
+    return () => {
+      roomChannelRef.current = null;
+      supabase.removeChannel(roomCh);
     };
-    const receive=m=>setMessages(v=>[...v,m]);
-    const blocked=d=>setNotice(d.message);
-    const chatErr=d=>setNotice(d.message);
-    const typingOn=()=>{setTyping(true);setTimeout(()=>setTyping(false),1600);};
-    const onContactUpdate=sr=>{
-      setShareRequest(sr);
-      setContactModal(true);
-      if (sr.status==='declined') setNotice('Échange de contacts refusé. Un éventuel paiement confirmé est crédité sur la session du demandeur.');
-      if (sr.status==='accepted') setNotice('Consentement mutuel validé : les coordonnées ont été partagées.');
-    };
-    socket.on('match:found',found);socket.on('match:waiting',waitingMatch);socket.on('chat:ended',ended);socket.on('chat:message',receive);socket.on('chat:blocked',blocked);socket.on('chat:error',chatErr);socket.on('chat:typing',typingOn);socket.on('contacts:update',onContactUpdate);
-    return ()=>{socket.off('match:found',found);socket.off('match:waiting',waitingMatch);socket.off('chat:ended',ended);socket.off('chat:message',receive);socket.off('chat:blocked',blocked);socket.off('chat:error',chatErr);socket.off('chat:typing',typingOn);socket.off('contacts:update',onContactUpdate);};
-  },[socket]);
+  }, [roomId, status, session.sessionId]);
+
+  // Synchronisation / filet de sécurité quand en attente ou en conversation
+  useEffect(() => {
+    if (status !== 'waiting' && status !== 'chatting') return;
+    const interval = setInterval(async () => {
+      try {
+        const d = await authFetch('/api/match/status');
+        if (d.status === 'chatting' && status === 'waiting') {
+          setRoomId(d.roomId);
+          setStatus('chatting');
+          setMessages(d.messages || []);
+          setNotice('Une personne a été trouvée. Bonne conversation !');
+        } else if (d.status === 'chatting' && d.messages) {
+          setMessages(prev => {
+            const ids = new Set(prev.map(m => m.id));
+            const added = d.messages.filter(m => !ids.has(m.id));
+            return added.length ? [...prev, ...added] : prev;
+          });
+        } else if (d.status === 'idle' && status === 'chatting') {
+          setStatus('idle');
+          setRoomId(null);
+          setMessages([]);
+          setNotice('Conversation terminée.');
+        }
+      } catch { /* ignore transient poll errors */ }
+    }, status === 'waiting' ? 2500 : 5000);
+    return () => clearInterval(interval);
+  }, [status]);
+
   useEffect(()=>endRef.current?.scrollIntoView({behavior:'smooth'}),[messages,typing]);
-  function start(){setNotice('');setMessages([]);socket.emit('match:find');setStatus('waiting');}
-  function send(e){e.preventDefault();if(!text.trim()||status!=='chatting')return;socket.emit('chat:message',{text});setText('');}
-  function next(){socket.emit('chat:next');setStatus('waiting');setNotice('Recherche d’une nouvelle personne…');}
-  function leave(){socket.emit('chat:leave');setStatus('idle');setMessages([]);setNotice('Tu as quitté la conversation.');}
-  function blockPartner(){socket.emit('chat:block');setBlockConfirm(false);}
+
+  async function start(){
+    setNotice(''); setMessages([]); setStatus('waiting');
+    try{
+      const d = await authFetch('/api/match/find', { method: 'POST' });
+      if (d.status === 'chatting') {
+        setRoomId(d.roomId); setStatus('chatting');
+        setNotice('Une personne a été trouvée. Bonne conversation !');
+      } else {
+        setNotice('Recherche d’une personne disponible…');
+      }
+    }catch(e){ setStatus('idle'); setNotice(e.message); }
+  }
+  async function send(e){
+    e.preventDefault();
+    if(!text.trim()||status!=='chatting')return;
+    const draft = text;
+    setText('');
+    try{
+      const d = await authFetch('/api/chat/message', { method: 'POST', body: JSON.stringify({ text: draft }) });
+      if (d.message) setMessages(v => v.some(m => m.id === d.message.id) ? v : [...v, d.message]);
+    }catch(err){
+      if (!err.blocked) setText(draft);
+      setNotice(err.message);
+    }
+  }
+  function notifyTyping() {
+    const now = Date.now();
+    if (roomChannelRef.current && now - lastTypingSentRef.current > 1000) {
+      lastTypingSentRef.current = now;
+      roomChannelRef.current.send({ type: 'broadcast', event: 'typing', payload: { sender: session.sessionId } });
+    }
+  }
+  async function next(){
+    setStatus('waiting'); setRoomId(null); setMessages([]); setNotice('Recherche d’une nouvelle personne…');
+    try{
+      const d = await authFetch('/api/chat/next', { method: 'POST' });
+      if (d.status === 'chatting') {
+        setRoomId(d.roomId); setStatus('chatting');
+        setNotice('Une personne a été trouvée. Bonne conversation !');
+      }
+    }catch(e){ setStatus('idle'); setNotice(e.message); }
+  }
+  async function leave(){
+    setStatus('idle'); setRoomId(null); setMessages([]); setNotice('Tu as quitté la conversation.');
+    try{ await authFetch('/api/chat/leave', { method: 'POST' }); }catch{}
+  }
+  async function blockPartner(){
+    setBlockConfirm(false);
+    try{
+      await authFetch('/api/chat/block', { method: 'POST' });
+      setStatus('idle'); setRoomId(null); setMessages([]);
+      setNotice('Interlocuteur bloqué. Vous ne serez plus mis en relation.');
+    }catch(e){ setNotice(e.message); }
+  }
+  async function sendReport(reason){
+    setReport(false);
+    try{
+      await authFetch('/api/chat/report', { method: 'POST', body: JSON.stringify({ reason }) });
+      setNotice('Merci. Ton signalement a été envoyé.');
+    }catch(e){ setNotice(e.message); }
+  }
   async function openContactExchange(){
     setPayError('');
     setContactModal(true);
     try{
       const [cfgRes, credRes] = await Promise.all([
         fetch(`${API}/api/payments/config`),
-        fetch(`${API}/api/session/credit`, { headers: { Authorization: `Bearer ${socket.auth.token}` } })
+        fetch(`${API}/api/session/credit`, { headers: { Authorization: `Bearer ${session.token}` } })
       ]);
       if (cfgRes.ok) setPayConfig(await cfgRes.json());
       if (credRes.ok) { const c = await credRes.json(); setCreditBalance(c.balance || 0); }
@@ -435,29 +589,33 @@ function Chat({ socket, onClose, online, waiting }) {
   async function initiateContactShare(provider=''){
     setPayBusy(true); setPayError('');
     try{
-      const r = await fetch(`${API}/api/contacts/request`, {
+      const d = await authFetch('/api/contacts/request', {
         method:'POST',
-        headers:{ 'Content-Type':'application/json', Authorization:`Bearer ${socket.auth.token}` },
         body: JSON.stringify({ provider })
       });
-      const d = await r.json().catch(()=>({}));
-      if (!r.ok) throw new Error(d.error || 'Demande impossible.');
       if (d.shareRequest) setShareRequest(d.shareRequest);
       if (d.checkoutUrl) window.open(d.checkoutUrl, '_blank', 'noopener,noreferrer');
     }catch(e){ setPayError(e.message); }finally{ setPayBusy(false); }
   }
-  function respondContactShare(accept){
+  async function respondContactShare(accept){
     if (!shareRequest) return;
-    socket.emit('contacts:respond', { shareRequestId: shareRequest.id, accept, contact: contactInput.trim() });
+    setPayError('');
+    try{
+      const d = await authFetch('/api/contacts/respond', {
+        method:'POST',
+        body: JSON.stringify({ shareRequestId: shareRequest.id, accept, contact: contactInput.trim() })
+      });
+      if (d.shareRequest) setShareRequest(d.shareRequest);
+    }catch(e){ setPayError(e.message); }
   }
-  return <div className="chat-screen"><div className="chat-top"><div><div className="eyebrow">ESPACE DE DISCUSSION</div><h2>Chat anonyme</h2></div><button className="icon-btn" onClick={onClose}><X/></button></div><div className="chat-layout"><aside className="chat-sidebar"><div className="avatar-orb"><Sparkles/></div><h3>{status==='chatting'?'Anonyme':'Prêt à rencontrer ?'}</h3><p>{status==='chatting'?'Tu discutes en privé avec une personne.':'Lance une recherche pour trouver quelqu’un.'}</p><div className="chat-status"><i className={status==='chatting'?'green':''}/>{status==='chatting'?'En conversation':status==='waiting'?'Recherche en cours':'Hors conversation'}</div><div className="sidebar-divider"/><div className="mini-stat"><Users size={16}/><span>{online} en ligne · {waiting} disponible(s)</span></div><div className="mini-stat"><ShieldCheck size={16}/><span>Discussion privée (18+)</span></div><div className="sidebar-tip">Ne partage jamais d'informations sensibles avec une personne que tu ne connais pas.</div></aside><section className="chat-main"><div className="chat-room-head"><div className="partner"><span className="partner-avatar"><Users size={18}/></span><div><strong>{status==='chatting'?'Utilisateur anonyme':'Jokkoo Chat'}</strong><small>{status==='chatting'?'Connecté':'En attente'}</small></div></div><div className="chat-actions"><button className="subtle-btn" onClick={()=>setReport(true)} disabled={status!=='chatting'} title="Signaler"><Flag size={15}/> <span>Signaler</span></button><button className="subtle-btn danger" onClick={()=>setBlockConfirm(true)} disabled={status!=='chatting'} title="Bloquer"><Ban size={15}/> <span>Bloquer</span></button><button className="subtle-btn" onClick={next} disabled={status==='idle'} title="Suivant"><SkipForward size={15}/> <span>Suivant</span></button><button className="subtle-btn danger" onClick={leave} disabled={status==='idle'} title="Quitter"><LogOut size={15}/></button></div></div><div className="messages-area">{status==='idle'&&<div className="empty-chat"><div className="empty-icon"><MessageCircle size={30}/></div><h3>Une conversation t'attend</h3><p>Appuie sur le bouton ci-dessous pour rencontrer quelqu'un au hasard.</p><button className="primary-btn" onClick={start}>Trouver quelqu'un <ArrowRight size={17}/></button></div>}{status==='waiting'&&<div className="empty-chat"><div className="loader-orbit"><span/></div><h3>Recherche en cours…</h3><p>Nous cherchons une personne disponible pour discuter avec toi.</p><button className="subtle-btn" onClick={leave}>Annuler la recherche</button></div>}{status==='chatting'&&<><div className="system-message">Vous êtes connectés anonymement. Soyez respectueux.</div>{messages.map(m=><div className={`message ${m.sender===socket.auth.sessionId?'mine':'theirs'}`} key={m.id}><div>{m.text}</div><time>{new Date(m.sentAt).toLocaleTimeString('fr-FR',{hour:'2-digit',minute:'2-digit'})}</time></div>)}{typing&&<div className="typing">L'interlocuteur écrit…</div>}<div ref={endRef}/></>}{notice&&status!=='waiting'&&<div className="notice">{notice}</div>}</div><div className="chat-bottom"><button className="contact-btn" onClick={openContactExchange} disabled={status!=='chatting'}><Heart size={16}/> {shareRequest?.status==='pending_consent'?'Demande de contacts en cours…':'Échanger nos contacts'}</button><form className="message-form" onSubmit={send}><input value={text} onChange={e=>{setText(e.target.value);socket.emit('chat:typing');}} placeholder={status==='chatting'?'Écris ton message…':'Lance une conversation pour écrire'} disabled={status!=='chatting'} maxLength={1000}/><button className="send-btn" disabled={status!=='chatting'||!text.trim()}><Send size={18}/></button></form><p className="chat-disclaimer"><Lock size={11}/> Ne partage pas de coordonnées dans le chat gratuit.</p></div></section></div>{report&&<div className="report-overlay"><div className="report-card"><h3>Signaler cette personne</h3><p className="muted">Un signalement sera transmis à l'administration.</p><div className="report-options">{['Comportement inapproprié','Harcèlement','Spam ou arnaque','Autre'].map(v=><button key={v} onClick={()=>{socket.emit('chat:report',{reason:v});setReport(false);setNotice('Merci. Ton signalement a été envoyé.');}}>{v}</button>)}</div><button className="subtle-btn" onClick={()=>setReport(false)}>Annuler</button></div></div>}{blockConfirm&&<div className="report-overlay"><div className="report-card"><h3>Bloquer cet interlocuteur ?</h3><p className="muted">La conversation va se terminer immédiatement et vous ne serez plus mis en relation pendant ta session.</p><div className="age-actions"><button className="subtle-btn" onClick={()=>setBlockConfirm(false)}>Annuler</button><button className="primary-btn" onClick={blockPartner}>Confirmer le blocage</button></div></div></div>}{contactModal&&<div className="report-overlay" onMouseDown={e=>e.target===e.currentTarget&&setContactModal(false)}><div className="report-card contact-modal"><button className="close-btn" onClick={()=>setContactModal(false)} aria-label="Fermer"><X size={16}/></button><div className="eyebrow">ÉCHANGE SÉCURISÉ</div><h3>Échanger nos contacts</h3>{payError&&<p className="error-text">{payError}</p>}{!shareRequest ? (<>{payConfig ? (<><p className="muted">Tarif actuel : <strong>{payConfig.price} {payConfig.currency}</strong>{creditBalance>0 ? ` · Ton crédit : ${creditBalance} ${payConfig.currency}` : ''}.</p><p className="muted">Le partage n'a lieu qu'après confirmation du paiement côté serveur et consentement des deux personnes. En cas de refus, le montant payé est crédité sur ta session.</p>{!payConfig.paymentsEnabled ? (<div className="notice">Les paiements sont actuellement désactivés par l'administrateur.</div>) : (payConfig.price===0 || creditBalance>=payConfig.price) ? (<button className="primary-btn" disabled={payBusy} onClick={()=>initiateContactShare('')}>{payBusy?'Envoi…':creditBalance>=payConfig.price && payConfig.price>0 ? `Utiliser mon crédit (${payConfig.price} F)` : 'Envoyer la demande (0 F)'}</button>) : (<div className="provider-grid">{payConfig.providers?.wave ? <button className="primary-btn" disabled={payBusy} onClick={()=>initiateContactShare('wave')}>Payer avec Wave ({payConfig.price} F)</button> : <div className="notice">Wave : non configuré (clés API manquantes côté serveur).</div>}{payConfig.providers?.orange_money ? <button className="primary-btn" disabled={payBusy} onClick={()=>initiateContactShare('orange_money')}>Payer avec Orange Money ({payConfig.price} F)</button> : <div className="notice">Orange Money : non configuré (clés API manquantes côté serveur).</div>}</div>)}</>) : <p className="muted">Chargement…</p>}</>) : (<div className="share-status-box"><p className="muted">Statut : <strong>{shareRequest.status}</strong> ({shareRequest.appliedPrice} {shareRequest.currency})</p>{shareRequest.status==='awaiting_payment' && <div className="notice">En attente de confirmation du paiement par webhook sécurisé…</div>}{shareRequest.status==='pending_consent' && (<>{!shareRequest.myConsent ? (<><p className="muted">{shareRequest.isRequester ? 'Paiement validé. Indique la coordonnée que tu veux partager :' : 'Ton interlocuteur souhaite échanger vos contacts. Acceptes-tu ?'}</p><input className="contact-input" value={contactInput} onChange={e=>setContactInput(e.target.value)} placeholder="Ex : +221 77 000 00 00 ou @pseudo" maxLength={160}/><div className="age-actions"><button type="button" className="subtle-btn danger" onClick={()=>respondContactShare(false)}>Refuser</button><button type="button" className="primary-btn" disabled={contactInput.trim().length<3} onClick={()=>respondContactShare(true)}>Accepter et partager</button></div></>) : (<div className="notice">Tu as accepté. En attente du consentement de ton interlocuteur…</div>)}</>)}{shareRequest.status==='accepted' && (<div className="shared-result"><p>Consentement mutuel confirmé !</p><strong>Contact de ton interlocuteur : {shareRequest.partnerContact}</strong></div>)}{shareRequest.status==='declined' && <div className="notice">Demande refusée. Si un paiement a été confirmé, il a été crédité sur la session du demandeur.</div>}{shareRequest.status==='cancelled' && <div className="notice">Paiement annulé ou échoué.</div>}</div>)}</div></div>}</div>;
+  return <div className="chat-screen"><div className="chat-top"><div><div className="eyebrow">ESPACE DE DISCUSSION</div><h2>Chat anonyme</h2></div><button className="icon-btn" onClick={()=>{leave();onClose();}}><X/></button></div><div className="chat-layout"><aside className="chat-sidebar"><div className="avatar-orb"><Sparkles/></div><h3>{status==='chatting'?'Anonyme':'Prêt à rencontrer ?'}</h3><p>{status==='chatting'?'Tu discutes en privé avec une personne.':'Lance une recherche pour trouver quelqu’un.'}</p><div className="chat-status"><i className={status==='chatting'?'green':''}/>{status==='chatting'?'En conversation':status==='waiting'?'Recherche en cours':'Hors conversation'}</div><div className="sidebar-divider"/><div className="mini-stat"><Users size={16}/><span>{online} en ligne · {waiting} disponible(s)</span></div><div className="mini-stat"><ShieldCheck size={16}/><span>Discussion privée (18+)</span></div><div className="sidebar-tip">Ne partage jamais d'informations sensibles avec une personne que tu ne connais pas.</div></aside><section className="chat-main"><div className="chat-room-head"><div className="partner"><span className="partner-avatar"><Users size={18}/></span><div><strong>{status==='chatting'?'Utilisateur anonyme':'Jokkoo Chat'}</strong><small>{status==='chatting'?'Connecté':'En attente'}</small></div></div><div className="chat-actions"><button className="subtle-btn" onClick={()=>setReport(true)} disabled={status!=='chatting'} title="Signaler"><Flag size={15}/> <span>Signaler</span></button><button className="subtle-btn danger" onClick={()=>setBlockConfirm(true)} disabled={status!=='chatting'} title="Bloquer"><Ban size={15}/> <span>Bloquer</span></button><button className="subtle-btn" onClick={next} disabled={status==='idle'} title="Suivant"><SkipForward size={15}/> <span>Suivant</span></button><button className="subtle-btn danger" onClick={leave} disabled={status==='idle'} title="Quitter"><LogOut size={15}/></button></div></div><div className="messages-area">{status==='idle'&&<div className="empty-chat"><div className="empty-icon"><MessageCircle size={30}/></div><h3>Une conversation t'attend</h3><p>Appuie sur le bouton ci-dessous pour rencontrer quelqu'un au hasard.</p><button className="primary-btn" onClick={start}>Trouver quelqu'un <ArrowRight size={17}/></button></div>}{status==='waiting'&&<div className="empty-chat"><div className="loader-orbit"><span/></div><h3>Recherche en cours…</h3><p>Nous cherchons une personne disponible pour discuter avec toi.</p><button className="subtle-btn" onClick={leave}>Annuler la recherche</button></div>}{status==='chatting'&&<><div className="system-message">Vous êtes connectés anonymement. Soyez respectueux.</div>{messages.map(m=><div className={`message ${m.sender===session.sessionId?'mine':'theirs'}`} key={m.id}><div>{m.text}</div><time>{new Date(m.sentAt).toLocaleTimeString('fr-FR',{hour:'2-digit',minute:'2-digit'})}</time></div>)}{typing&&<div className="typing">L'interlocuteur écrit…</div>}<div ref={endRef}/></>}{notice&&status!=='waiting'&&<div className="notice">{notice}</div>}</div><div className="chat-bottom"><button className="contact-btn" onClick={openContactExchange} disabled={status!=='chatting'}><Heart size={16}/> {shareRequest?.status==='pending_consent'?'Demande de contacts en cours…':'Échanger nos contacts'}</button><form className="message-form" onSubmit={send}><input value={text} onChange={e=>{setText(e.target.value);notifyTyping();}} placeholder={status==='chatting'?'Écris ton message…':'Lance une conversation pour écrire'} disabled={status!=='chatting'} maxLength={1000}/><button className="send-btn" disabled={status!=='chatting'||!text.trim()}><Send size={18}/></button></form><p className="chat-disclaimer"><Lock size={11}/> Ne partage pas de coordonnées dans le chat gratuit.</p></div></section></div>{report&&<div className="report-overlay"><div className="report-card"><h3>Signaler cette personne</h3><p className="muted">Un signalement sera transmis à l'administration.</p><div className="report-options">{['Comportement inapproprié','Harcèlement','Spam ou arnaque','Autre'].map(v=><button key={v} onClick={()=>sendReport(v)}>{v}</button>)}</div><button className="subtle-btn" onClick={()=>setReport(false)}>Annuler</button></div></div>}{blockConfirm&&<div className="report-overlay"><div className="report-card"><h3>Bloquer cet interlocuteur ?</h3><p className="muted">La conversation va se terminer immédiatement et vous ne serez plus mis en relation pendant ta session.</p><div className="age-actions"><button className="subtle-btn" onClick={()=>setBlockConfirm(false)}>Annuler</button><button className="primary-btn" onClick={blockPartner}>Confirmer le blocage</button></div></div></div>}{contactModal&&<div className="report-overlay" onMouseDown={e=>e.target===e.currentTarget&&setContactModal(false)}><div className="report-card contact-modal"><button className="close-btn" onClick={()=>setContactModal(false)} aria-label="Fermer"><X size={16}/></button><div className="eyebrow">ÉCHANGE SÉCURISÉ</div><h3>Échanger nos contacts</h3>{payError&&<p className="error-text">{payError}</p>}{!shareRequest ? (<>{payConfig ? (<><p className="muted">Tarif actuel : <strong>{payConfig.price} {payConfig.currency}</strong>{creditBalance>0 ? ` · Ton crédit : ${creditBalance} ${payConfig.currency}` : ''}.</p><p className="muted">Le partage n'a lieu qu'après confirmation du paiement côté serveur et consentement des deux personnes. En cas de refus, le montant payé est crédité sur ta session.</p>{!payConfig.paymentsEnabled ? (<div className="notice">Les paiements sont actuellement désactivés par l'administrateur.</div>) : (payConfig.price===0 || creditBalance>=payConfig.price) ? (<button className="primary-btn" disabled={payBusy} onClick={()=>initiateContactShare('')}>{payBusy?'Envoi…':creditBalance>=payConfig.price && payConfig.price>0 ? `Utiliser mon crédit (${payConfig.price} F)` : 'Envoyer la demande (0 F)'}</button>) : (<div className="provider-grid">{payConfig.providers?.wave ? <button className="primary-btn" disabled={payBusy} onClick={()=>initiateContactShare('wave')}>Payer avec Wave ({payConfig.price} F)</button> : <div className="notice">Wave : non configuré (clés API manquantes côté serveur).</div>}{payConfig.providers?.orange_money ? <button className="primary-btn" disabled={payBusy} onClick={()=>initiateContactShare('orange_money')}>Payer avec Orange Money ({payConfig.price} F)</button> : <div className="notice">Orange Money : non configuré (clés API manquantes côté serveur).</div>}</div>)}</>) : <p className="muted">Chargement…</p>}</>) : (<div className="share-status-box"><p className="muted">Statut : <strong>{shareRequest.status}</strong> ({shareRequest.appliedPrice} {shareRequest.currency})</p>{shareRequest.status==='awaiting_payment' && <div className="notice">En attente de confirmation du paiement par webhook sécurisé…</div>}{shareRequest.status==='pending_consent' && (<>{!shareRequest.myConsent ? (<><p className="muted">{shareRequest.isRequester ? 'Paiement validé. Indique la coordonnée que tu veux partager :' : 'Ton interlocuteur souhaite échanger vos contacts. Acceptes-tu ?'}</p><input className="contact-input" value={contactInput} onChange={e=>setContactInput(e.target.value)} placeholder="Ex : +221 77 000 00 00 ou @pseudo" maxLength={160}/><div className="age-actions"><button type="button" className="subtle-btn danger" onClick={()=>respondContactShare(false)}>Refuser</button><button type="button" className="primary-btn" disabled={contactInput.trim().length<3} onClick={()=>respondContactShare(true)}>Accepter et partager</button></div></>) : (<div className="notice">Tu as accepté. En attente du consentement de ton interlocuteur…</div>)}</>)}{shareRequest.status==='accepted' && (<div className="shared-result"><p>Consentement mutuel confirmé !</p><strong>Contact de ton interlocuteur : {shareRequest.partnerContact}</strong></div>)}{shareRequest.status==='declined' && <div className="notice">Demande refusée. Si un paiement a été confirmé, il a été crédité sur la session du demandeur.</div>}{shareRequest.status==='cancelled' && <div className="notice">Paiement annulé ou échoué.</div>}</div>)}</div></div>}</div>;
 }
 
 export default function App(){
   const [online,setOnline]=useState(0);
   const [waiting,setWaiting]=useState(0);
   const [chatOpen,setChatOpen]=useState(false);
-  const [socket,setSocket]=useState(null);
+  const [session,setSession]=useState(null);
   const [admin,setAdmin]=useState(false);
   const [legalTab,setLegalTab]=useState(null);
   const [ageGate,setAgeGate]=useState(false);
@@ -467,11 +625,8 @@ export default function App(){
   async function connectChat(ageConfirmed=false){
     setAgeBusy(true);
     try{
-      const {token,sessionId}=await getSession(ageConfirmed);
-      const s=io(API,{auth:{token,sessionId},transports:['websocket','polling']});
-      s.on('connect_error',e=>setError(e.message));
-      s.on('public:stats',d=>{setOnline(d.online||0);setWaiting(d.waiting||0);});
-      setSocket(s);setChatOpen(true);setAgeGate(false);setError('');
+      const s=await getSession(ageConfirmed);
+      setSession(s);setChatOpen(true);setAgeGate(false);setError('');
     }catch(e){setError(e.message);}finally{setAgeBusy(false);}
   }
   function launch(){
@@ -479,7 +634,26 @@ export default function App(){
     else{setError('');setAgeGate(true);}
   }
   useEffect(()=>{document.documentElement.dataset.theme=theme;localStorage.setItem('jokkoo_theme',theme);},[theme]);
-  useEffect(()=>{fetch(`${API}/api/public/stats`).then(r=>r.json()).then(d=>{setOnline(d.online||0);setWaiting(d.waiting||0);}).catch(()=>{});},[]);
-  useEffect(()=>()=>socket?.disconnect(),[socket]);
-  return <div className="app-shell"><div className="ambient ambient-one"/><div className="ambient ambient-two"/><Header online={online} waiting={waiting} onAdmin={()=>setAdmin(true)} onLegal={setLegalTab} theme={theme} onToggleTheme={()=>setTheme(t=>t==='dark'?'light':'dark')}/>{!chatOpen?<><main><section className="hero"><div className="hero-copy"><div className="eyebrow"><span className="eyebrow-line"/> LE HASARD FAIT BIEN LES CHOSES · 18+</div><h1>Une rencontre.<br/><span>Mille possibilités.</span></h1><p className="hero-text">Fais connaissance avec de nouvelles personnes, simplement. Une conversation anonyme à la fois, sans inscription et sans pression.</p><div className="hero-actions"><button className="primary-btn big" onClick={launch}>Commencer à discuter <ArrowRight size={18}/></button><div className="hero-proof"><span className="proof-icon"><ShieldCheck size={16}/></span><span>100% anonyme · 18+<br/><small>Pas de compte à créer</small></span></div></div>{error&&<p className="error-text">{error}</p>}<div className="hero-live"><span className="live-pulse"/><strong>{online}</strong> en ligne · <strong>{waiting}</strong> disponible(s) pour discuter</div></div><div className="hero-visual"><div className="orbit orbit-a"/><div className="orbit orbit-b"/><div className="orbit-core"><div className="core-glow"/><MessageCircle size={55}/><span>J</span></div><div className="float-card card-a"><span className="float-avatar purple"><Users size={17}/></span><div><strong>Nouvelle rencontre</strong><small>Une connexion inattendue</small></div><span className="float-dot"/></div><div className="float-card card-b"><span className="float-avatar blue"><MessageCircle size={17}/></span><div><strong>Conversation privée</strong><small>Juste vous deux</small></div><span className="float-dot"/></div><div className="spark spark-one">✦</div><div className="spark spark-two">✧</div></div></section><section className="trust-strip"><div><Users/><strong>{online} en ligne · {waiting} dispo</strong><span>statistiques en direct</span></div><div><Zap/><strong>Instantané</strong><span>échanges en temps réel</span></div><div><ShieldCheck/><strong>Adultes (18+)</strong><span>aucun compte nécessaire</span></div></section><section className="features" id="how"><div className="section-heading"><div className="eyebrow">L'EXPÉRIENCE JOKKOO</div><h2>Simple comme <span>bonjour.</span></h2><p>Pas de profil à remplir, pas de long formulaire. Juste une envie de parler.</p></div><div className="feature-grid"><article className="feature-card"><div className="feature-icon purple-bg"><Users/></div><h3>Rencontre aléatoire</h3><p>Le système te connecte automatiquement à une personne disponible.</p></article><article className="feature-card"><div className="feature-icon blue-bg"><MessageCircle/></div><h3>Discussion instantanée</h3><p>Échange des messages en direct dans un espace privé à deux.</p></article><article className="feature-card"><div className="feature-icon pink-bg"><Heart/></div><h3>À toi de décider</h3><p>Si le courant passe, demande à échanger vos contacts avec un accord mutuel.</p></article></div></section><section className="safety" id="safety"><div className="safety-icon"><ShieldCheck size={28}/></div><div><h3>Ta tranquillité compte.</h3><p>Les conversations sont privées et réservées aux adultes (18+). Tu peux quitter à tout moment, passer à une autre personne, bloquer ou signaler un comportement inapproprié. <button type="button" className="inline-link" onClick={()=>setLegalTab('privacy')}>Lire la politique de confidentialité</button>.</p></div><span className="safety-tag">SAFE SPACE · 18+</span></section><section className="bottom-cta"><div className="eyebrow">ET SI C'ÉTAIT LE DÉBUT DE QUELQUE CHOSE ?</div><h2>La prochaine conversation<br/><span>est peut-être la bonne.</span></h2><button className="primary-btn big" onClick={launch}>Je me lance <ArrowRight size={18}/></button></section></main><footer><a className="brand" href="#"><span className="brand-mark"><MessageCircle size={17}/></span>jokkoo<span className="brand-dot">.</span></a><span>© {new Date().getFullYear()} Jokkoo (18+). Parle librement, reste respectueux.</span><div><button type="button" onClick={()=>setLegalTab('privacy')}>Confidentialité</button><button type="button" onClick={()=>setLegalTab('terms')}>Conditions</button><a href="#how">À propos</a><button onClick={()=>setAdmin(true)}>Admin</button></div></footer></>:socket&&<Chat socket={socket} onClose={()=>{socket.emit('chat:leave');socket.disconnect();setSocket(null);setChatOpen(false);}} online={online} waiting={waiting}/>}<AnimatePresence>{admin&&<Admin onClose={()=>setAdmin(false)}/>}{legalTab&&<LegalModal initialTab={legalTab} onClose={()=>setLegalTab(null)}/>}{ageGate&&<AgeGateModal onConfirm={()=>connectChat(true)} onCancel={()=>setAgeGate(false)} onOpenLegal={setLegalTab} busy={ageBusy} error={error}/>}</AnimatePresence></div>;
+  useEffect(()=>{
+    const loadStats=()=>fetch(`${API}/api/public/stats`).then(r=>r.json()).then(d=>{setOnline(d.online||0);setWaiting(d.waiting||0);}).catch(()=>{});
+    loadStats();
+    const t=setInterval(loadStats,15000);
+    return ()=>clearInterval(t);
+  },[]);
+  useEffect(()=>{
+    if(!supabase) return;
+    const key = session?.sessionId || `guest-${Math.random().toString(36).slice(2,10)}`;
+    const lobby = supabase.channel('jokkoo:lobby', { config: { presence: { key } } });
+    lobby
+      .on('presence', { event: 'sync' }, () => {
+        const state = lobby.presenceState();
+        const entries = Object.values(state).flat();
+        setOnline(entries.length);
+      })
+      .subscribe(async status => {
+        if (status === 'SUBSCRIBED') await lobby.track({ online: true });
+      });
+    return () => { supabase.removeChannel(lobby); };
+  },[session?.sessionId]);
+  return <div className="app-shell"><div className="ambient ambient-one"/><div className="ambient ambient-two"/><Header online={online} waiting={waiting} onAdmin={()=>setAdmin(true)} onLegal={setLegalTab} theme={theme} onToggleTheme={()=>setTheme(t=>t==='dark'?'light':'dark')}/>{!chatOpen?<><main><section className="hero"><div className="hero-copy"><div className="eyebrow"><span className="eyebrow-line"/> LE HASARD FAIT BIEN LES CHOSES · 18+</div><h1>Une rencontre.<br/><span>Mille possibilités.</span></h1><p className="hero-text">Fais connaissance avec de nouvelles personnes, simplement. Une conversation anonyme à la fois, sans inscription et sans pression.</p><div className="hero-actions"><button className="primary-btn big" onClick={launch}>Commencer à discuter <ArrowRight size={18}/></button><div className="hero-proof"><span className="proof-icon"><ShieldCheck size={16}/></span><span>100% anonyme · 18+<br/><small>Pas de compte à créer</small></span></div></div>{error&&<p className="error-text">{error}</p>}<div className="hero-live"><span className="live-pulse"/><strong>{online}</strong> en ligne · <strong>{waiting}</strong> disponible(s) pour discuter</div></div><div className="hero-visual"><div className="orbit orbit-a"/><div className="orbit orbit-b"/><div className="orbit-core"><div className="core-glow"/><MessageCircle size={55}/><span>J</span></div><div className="float-card card-a"><span className="float-avatar purple"><Users size={17}/></span><div><strong>Nouvelle rencontre</strong><small>Une connexion inattendue</small></div><span className="float-dot"/></div><div className="float-card card-b"><span className="float-avatar blue"><MessageCircle size={17}/></span><div><strong>Conversation privée</strong><small>Juste vous deux</small></div><span className="float-dot"/></div><div className="spark spark-one">✦</div><div className="spark spark-two">✧</div></div></section><section className="trust-strip"><div><Users/><strong>{online} en ligne · {waiting} dispo</strong><span>statistiques en direct</span></div><div><Zap/><strong>Instantané</strong><span>échanges en temps réel</span></div><div><ShieldCheck/><strong>Adultes (18+)</strong><span>aucun compte nécessaire</span></div></section><section className="features" id="how"><div className="section-heading"><div className="eyebrow">L'EXPÉRIENCE JOKKOO</div><h2>Simple comme <span>bonjour.</span></h2><p>Pas de profil à remplir, pas de long formulaire. Juste une envie de parler.</p></div><div className="feature-grid"><article className="feature-card"><div className="feature-icon purple-bg"><Users/></div><h3>Rencontre aléatoire</h3><p>Le système te connecte automatiquement à une personne disponible.</p></article><article className="feature-card"><div className="feature-icon blue-bg"><MessageCircle/></div><h3>Discussion instantanée</h3><p>Échange des messages en direct dans un espace privé à deux.</p></article><article className="feature-card"><div className="feature-icon pink-bg"><Heart/></div><h3>À toi de décider</h3><p>Si le courant passe, demande à échanger vos contacts avec un accord mutuel.</p></article></div></section><section className="safety" id="safety"><div className="safety-icon"><ShieldCheck size={28}/></div><div><h3>Ta tranquillité compte.</h3><p>Les conversations sont privées et réservées aux adultes (18+). Tu peux quitter à tout moment, passer à une autre personne, bloquer ou signaler un comportement inapproprié. <button type="button" className="inline-link" onClick={()=>setLegalTab('privacy')}>Lire la politique de confidentialité</button>.</p></div><span className="safety-tag">SAFE SPACE · 18+</span></section><section className="bottom-cta"><div className="eyebrow">ET SI C'ÉTAIT LE DÉBUT DE QUELQUE CHOSE ?</div><h2>La prochaine conversation<br/><span>est peut-être la bonne.</span></h2><button className="primary-btn big" onClick={launch}>Je me lance <ArrowRight size={18}/></button></section></main><footer><a className="brand" href="#"><span className="brand-mark"><MessageCircle size={17}/></span>jokkoo<span className="brand-dot">.</span></a><span>© {new Date().getFullYear()} Jokkoo (18+). Parle librement, reste respectueux.</span><div><button type="button" onClick={()=>setLegalTab('privacy')}>Confidentialité</button><button type="button" onClick={()=>setLegalTab('terms')}>Conditions</button><a href="#how">À propos</a><button onClick={()=>setAdmin(true)}>Admin</button></div></footer></>:session&&<Chat session={session} onClose={()=>{setChatOpen(false);}} online={online} waiting={waiting}/>}<AnimatePresence>{admin&&<Admin onClose={()=>setAdmin(false)}/>}{legalTab&&<LegalModal initialTab={legalTab} onClose={()=>setLegalTab(null)}/>}{ageGate&&<AgeGateModal onConfirm={()=>connectChat(true)} onCancel={()=>setAgeGate(false)} onOpenLegal={setLegalTab} busy={ageBusy} error={error}/>}</AnimatePresence></div>;
 }
