@@ -31,25 +31,6 @@ Jokkoo est une plateforme web permettant à des adultes (**18 ans et plus**) de 
 - npm
 - Une base PostgreSQL (ex. [Supabase](https://supabase.com/))
 
-## Variables d'environnement
-
-### Serveur (`server/.env`, voir `server/.env.example`)
-
-- `PORT` : port HTTP du serveur (défaut `4000`)
-- `CLIENT_ORIGIN` : URL(s) autorisée(s) du frontend (ex. `http://localhost:5173`)
-- `JWT_SECRET` : secret aléatoire d'au moins 32 caractères
-- `ADMIN_PASSWORD` : mot de passe administrateur initial (12 caractères min.)
-- `CONTACT_PRICE_FCFA` : tarif initial en FCFA (défaut `500`)
-- `DATABASE_URL` : URI PostgreSQL Supabase (toujours côté serveur uniquement)
-- `DATABASE_SSL` : `true` pour Supabase cloud, `false` en local sans SSL
-- `DATA_RETENTION_DAYS` : durée de conservation des données temporaires en jours (défaut `30`)
-- `APP_PUBLIC_URL` / `SERVER_PUBLIC_URL` : URLs publiques pour les redirections et webhooks de paiement
-- `WAVE_API_KEY`, `WAVE_WEBHOOK_SECRET`, `WAVE_API_URL` : clés Wave (optionnelles en dev)
-- `ORANGE_MONEY_CLIENT_ID`, `ORANGE_MONEY_CLIENT_SECRET`, `ORANGE_MONEY_MERCHANT_KEY`, `ORANGE_MONEY_WEBHOOK_SECRET`, `ORANGE_MONEY_API_URL` : clés Orange Money (optionnelles en dev)
-
-### Client (`client/.env`, voir `client/.env.example`)
-
-- `VITE_API_URL` : URL de l'API backend (défaut `http://localhost:4000`)
 
 ## Installation et lancement en local
 
@@ -63,19 +44,10 @@ npm run dev
 
 Au démarrage, le serveur exécute la migration idempotente des tables (également disponible dans `server/database.sql`).
 
-## Déploiement 100 % gratuit sans carte bancaire (Netlify + Supabase)
+## Déploiement 100 % gratuit  (Netlify + Supabase)
 
 Le projet est configuré pour tourner intégralement sur **Netlify** (frontend + Netlify Functions dans `netlify/functions/api.mjs`) et **Supabase** (PostgreSQL + Supabase Realtime) sans serveur externe :
 
 1. **Supabase** :
-   - Crée un projet Supabase et récupère `DATABASE_URL` (**Project Settings → Database**, URI du pooler).
-   - Récupère `SUPABASE_URL`, `SUPABASE_ANON_KEY` et `SUPABASE_SERVICE_ROLE_KEY` (**Project Settings → API**).
+  
 2. **Netlify** :
-   - Importe le dépôt GitHub sur Netlify ; `netlify.toml` configure automatiquement `client/dist`, `netlify/functions` et la redirection `/api/*`.
-   - Dans **Site configuration → Environment variables**, renseigne :
-     - `DATABASE_URL`, `DATABASE_SSL=true`, `JWT_SECRET` (32+ car.), `ADMIN_PASSWORD` (12+ car.), `CONTACT_PRICE_FCFA=500`, `DATA_RETENTION_DAYS=30`
-     - `SUPABASE_URL`, `SUPABASE_ANON_KEY`, `SUPABASE_SERVICE_ROLE_KEY`
-     - `VITE_SUPABASE_URL` (même valeur que `SUPABASE_URL`), `VITE_SUPABASE_ANON_KEY` (même valeur que `SUPABASE_ANON_KEY`)
-     - `APP_PUBLIC_URL` et `SERVER_PUBLIC_URL` (ton URL Netlify `https://ton-site.netlify.app`)
-     - Laisse `VITE_API_URL` vide pour que `/api/*` pointe directement vers Netlify Functions.
-   - Déploie puis vérifie `https://ton-site.netlify.app/api/health`.
