@@ -514,16 +514,29 @@ function Chat({ session, onClose, online, waiting }) {
   }, [status]);
 
   useEffect(() => {
+    if (status !== 'waiting' && status !== 'chatting') return;
+    const onPageHide = () => {
+      fetch(`${API}/api/chat/leave`, {
+        method: 'POST',
+        headers: { Authorization: `Bearer ${session.token}` },
+        keepalive: true
+      }).catch(() => {});
+    };
+    window.addEventListener('pagehide', onPageHide);
+    return () => window.removeEventListener('pagehide', onPageHide);
+  }, [status, session.token]);
+
+  useEffect(() => {
     const el = messagesRef.current;
     if (el) el.scrollTop = el.scrollHeight;
   }, [messages, typing]);
 
   async function start(){
-    setNotice(''); setMessages([]); setStatus('waiting');
+    setNotice(''); setRoomId(null); setMessages([]); setShareRequest(null); setStatus('waiting');
     try{
       const d = await authFetch('/api/match/find', { method: 'POST' });
       if (d.status === 'chatting') {
-        setRoomId(d.roomId); setStatus('chatting');
+        setRoomId(d.roomId); setMessages([]); setStatus('chatting');
         setNotice('Une personne a été trouvée. Bonne conversation !');
       } else {
         setNotice('Recherche d’une personne disponible…');

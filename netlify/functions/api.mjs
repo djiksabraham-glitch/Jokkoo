@@ -221,16 +221,14 @@ async function endActiveConversation(sessionId, reason = 'ended', initiatorReaso
 
 async function findOrQueueMatch(sessionId) {
   await query('UPDATE anonymous_sessions SET last_seen=NOW() WHERE id=$1', [sessionId]);
-  const active = await getActiveConversation(sessionId);
-  if (active) {
-    return { status: 'chatting', roomId: active.id, partnerAlias: 'Anonyme' };
-  }
+  // Terminer toute conversation résiduelle avant de lancer une nouvelle recherche
+  await endActiveConversation(sessionId, 'ended');
 
   const client = await pool.connect();
   try {
     await client.query('BEGIN');
-    // Nettoyer la file des entrées trop anciennes (> 2 min sans activité)
-    await client.query("DELETE FROM match_queue WHERE queued_at < NOW() - INTERVAL '2 minutes'");
+    // Nettoyer la file des sessions inactives (> 20s sans heartbeat)
+    await client.query("DELETE FROM match_queue WHERE queued_at < NOW() - INTERVAL '20 seconds'");
     await client.query('DELETE FROM match_queue WHERE session_id=$1', [sessionId]);
 
     const candidate = await client.query(
@@ -389,7 +387,7 @@ router.get('/public/stats', async (_req, res) => {
   try {
     const [onlineRes, waitingRes] = await Promise.all([
       query("SELECT COUNT(*)::int AS count FROM anonymous_sessions WHERE banned=FALSE AND last_seen >= NOW() - INTERVAL '2 minutes'"),
-      query("SELECT COUNT(*)::int AS count FROM match_queue WHERE queued_at >= NOW() - INTERVAL '2 minutes'")
+      query("SELECT COUNT(*)::int AS count FROM match_queue WHERE queued_at >= NOW() - INTERVAL '20 seconds'")
     ]);
     res.json({ online: onlineRes.rows[0].count, waiting: waitingRes.rows[0].count });
   } catch { res.json({ online: 0, waiting: 0 }); }
@@ -423,7 +421,7 @@ router.get('/match/status', requireSession, async (req, res) => {
       );
       return res.json({ status: 'chatting', roomId: active.id, messages: msgs.rows });
     }
-    const q = await query("SELECT 1 FROM match_queue WHERE session_id=$1 AND queued_at >= NOW() - INTERVAL '2 minutes'", [req.sessionId]);
+    const q = await query("SELECT 1 FROM match_queue WHERE session_id=$1 AND queued_at >= NOW() - INTERVAL '20 seconds'", [req.sessionId]);
     if (q.rowCount) {
       await query('UPDATE match_queue SET queued_at=NOW() WHERE session_id=$1', [req.sessionId]);
       return res.json({ status: 'waiting' });
@@ -661,7 +659,7 @@ router.get('/admin/stats', requireAdmin, async (_req, res) => {
   try {
     const [onlineRes, waitingRes, activeConv, counts, revenue, reportCount, paymentCount, analytics, bans, conv] = await Promise.all([
       query("SELECT COUNT(*)::int AS count FROM anonymous_sessions WHERE banned=FALSE AND last_seen >= NOW() - INTERVAL '2 minutes'"),
-      query("SELECT COUNT(*)::int AS count FROM match_queue WHERE queued_at >= NOW() - INTERVAL '2 minutes'"),
+      query("SELECT COUNT(*)::int AS count FROM match_queue WHERE queued_at >= NOW() - INTERVAL '20 seconds'"),
       query("SELECT COUNT(*)::int AS count FROM conversations WHERE status='active'"),
       query("SELECT COUNT(*) FILTER (WHERE started_at >= NOW() - INTERVAL '24 hours')::int AS conversations_today FROM conversations"),
       query("SELECT COALESCE(SUM(amount),0)::int AS revenue FROM payments WHERE status='confirmed'"),
