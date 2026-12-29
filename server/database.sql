@@ -16,12 +16,14 @@ CREATE TABLE IF NOT EXISTS session_blocks (
 );
 CREATE TABLE IF NOT EXISTS match_queue (
   session_id UUID PRIMARY KEY REFERENCES anonymous_sessions(id) ON DELETE CASCADE,
+  theme TEXT NOT NULL DEFAULT 'general',
   queued_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
 );
 CREATE TABLE IF NOT EXISTS conversations (
   id UUID PRIMARY KEY,
   participant_one UUID NOT NULL REFERENCES anonymous_sessions(id),
   participant_two UUID NOT NULL REFERENCES anonymous_sessions(id),
+  theme TEXT NOT NULL DEFAULT 'general',
   started_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
   ended_at TIMESTAMPTZ,
   status TEXT NOT NULL DEFAULT 'active' CHECK (status IN ('active','ended','interrupted'))

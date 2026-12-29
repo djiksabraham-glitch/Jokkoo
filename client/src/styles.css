@@ -53,3 +53,15 @@
 .shared-result{padding:14px;border:1px solid #45e0a155;background:#45e0a114;border-radius:12px;margin-top:10px;font-size:12px}
 .shared-result p{margin:0 0 6px;color:#67dca9;font-weight:600}
 [data-theme="light"] .contact-input{background:#f2f0fa;color:#171525;border-color:rgba(20,18,40,.12)}
+.theme-picker-wrap{max-width:560px;width:100%}
+.theme-grid{display:grid;grid-template-columns:repeat(2,1fr);gap:9px;margin:14px 0 18px;text-align:left}
+.theme-chip{border:1px solid var(--line);background:#ffffff05;border-radius:12px;padding:10px 12px;color:inherit;transition:.2s;display:flex;flex-direction:column;gap:3px}
+.theme-chip:hover{border-color:#9b7bff77;background:#9b7bff12}
+.theme-chip.active{border-color:#9b7bff;background:linear-gradient(135deg,#8c65f529,#547ff524);box-shadow:0 0 18px #8c65f526}
+.theme-chip>div{display:flex;align-items:center;justify-content:space-between;gap:6px}
+.theme-chip strong{font:600 12px 'Space Grotesk'}
+.theme-chip small{font-size:10px;color:var(--muted);line-height:1.35}
+.theme-count{font-size:9px;padding:2px 6px;border-radius:10px;background:#45e0a122;color:#67dca9;white-space:nowrap}
+[data-theme="light"] .theme-chip{background:rgba(20,18,40,.03);border-color:rgba(20,18,40,.12)}
+[data-theme="light"] .theme-chip.active{background:rgba(140,101,245,.12);border-color:#8c65f5}
+@media(max-width:560px){.theme-grid{grid-template-columns:1fr}}

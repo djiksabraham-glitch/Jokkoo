@@ -63,12 +63,16 @@ async function ensureInitialized() {
         );
         CREATE TABLE IF NOT EXISTS match_queue (
           session_id UUID PRIMARY KEY REFERENCES anonymous_sessions(id) ON DELETE CASCADE,
+          theme TEXT NOT NULL DEFAULT 'general',
           queued_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
         );
+        ALTER TABLE match_queue ADD COLUMN IF NOT EXISTS theme TEXT NOT NULL DEFAULT 'general';
         CREATE TABLE IF NOT EXISTS conversations (
           id UUID PRIMARY KEY, participant_one UUID NOT NULL REFERENCES anonymous_sessions(id), participant_two UUID NOT NULL REFERENCES anonymous_sessions(id),
+          theme TEXT NOT NULL DEFAULT 'general',
           started_at TIMESTAMPTZ NOT NULL DEFAULT NOW(), ended_at TIMESTAMPTZ, status TEXT NOT NULL DEFAULT 'active' CHECK (status IN ('active','ended','interrupted'))
         );
+        ALTER TABLE conversations ADD COLUMN IF NOT EXISTS theme TEXT NOT NULL DEFAULT 'general';
         CREATE INDEX IF NOT EXISTS conversations_started_at_idx ON conversations(started_at);
         CREATE TABLE IF NOT EXISTS chat_messages (
           id UUID PRIMARY KEY, conversation_id UUID NOT NULL REFERENCES conversations(id) ON DELETE CASCADE,
@@ -219,7 +223,14 @@ async function endActiveConversation(sessionId, reason = 'ended', initiatorReaso
   return conv;
 }
 
-async function findOrQueueMatch(sessionId) {
+const ALLOWED_THEMES = new Set(['general', 'manga', 'religion', 'confidence', 'tech', 'love', 'culture', 'business']);
+const normalizeTheme = raw => {
+  const t = String(raw || 'general').toLowerCase().trim();
+  return ALLOWED_THEMES.has(t) ? t : 'general';
+};
+
+async function findOrQueueMatch(sessionId, rawTheme = 'general') {
+  const theme = normalizeTheme(rawTheme);
   await query('UPDATE anonymous_sessions SET last_seen=NOW() WHERE id=$1', [sessionId]);
   // Terminer toute conversation résiduelle avant de lancer une nouvelle recherche
   await endActiveConversation(sessionId, 'ended');
@@ -236,6 +247,7 @@ async function findOrQueueMatch(sessionId) {
        FROM match_queue q
        JOIN anonymous_sessions s ON s.id = q.session_id
        WHERE q.session_id <> $1
+         AND q.theme = $2
          AND s.banned = FALSE
          AND (s.suspended_until IS NULL OR s.suspended_until <= NOW())
          AND NOT EXISTS (
@@ -250,33 +262,33 @@ async function findOrQueueMatch(sessionId) {
        ORDER BY q.queued_at ASC
        LIMIT 1
        FOR UPDATE OF q SKIP LOCKED`,
-      [sessionId]
+      [sessionId, theme]
     );
 
     if (!candidate.rowCount) {
       await client.query(
-        'INSERT INTO match_queue(session_id, queued_at) VALUES($1, NOW()) ON CONFLICT(session_id) DO UPDATE SET queued_at=NOW()',
-        [sessionId]
+        'INSERT INTO match_queue(session_id, theme, queued_at) VALUES($1, $2, NOW()) ON CONFLICT(session_id) DO UPDATE SET theme=EXCLUDED.theme, queued_at=NOW()',
+        [sessionId, theme]
       );
       await client.query('COMMIT');
-      return { status: 'waiting' };
+      return { status: 'waiting', theme };
     }
 
     const partnerId = candidate.rows[0].session_id;
     await client.query('DELETE FROM match_queue WHERE session_id = ANY($1::uuid[])', [[sessionId, partnerId]]);
     const roomId = crypto.randomUUID();
     await client.query(
-      'INSERT INTO conversations(id, participant_one, participant_two) VALUES($1,$2,$3)',
-      [roomId, sessionId, partnerId]
+      'INSERT INTO conversations(id, participant_one, participant_two, theme) VALUES($1,$2,$3,$4)',
+      [roomId, sessionId, partnerId, theme]
     );
     await client.query('COMMIT');
 
     await Promise.all([
-      logEvent('conversation_started', sessionId, { conversationId: roomId }),
-      logEvent('conversation_started', partnerId, { conversationId: roomId }),
-      broadcastRealtime(`jokkoo:user:${partnerId}`, 'match:found', { roomId, partnerAlias: 'Anonyme' })
+      logEvent('conversation_started', sessionId, { conversationId: roomId, theme }),
+      logEvent('conversation_started', partnerId, { conversationId: roomId, theme }),
+      broadcastRealtime(`jokkoo:user:${partnerId}`, 'match:found', { roomId, theme, partnerAlias: 'Anonyme' })
     ]);
-    return { status: 'chatting', roomId, partnerAlias: 'Anonyme' };
+    return { status: 'chatting', roomId, theme, partnerAlias: 'Anonyme' };
   } catch (err) {
     await client.query('ROLLBACK');
     throw err;
@@ -385,12 +397,14 @@ router.get('/health', async (_req, res) => {
 
 router.get('/public/stats', async (_req, res) => {
   try {
-    const [onlineRes, waitingRes] = await Promise.all([
+    const [onlineRes, waitingRes, themeRes] = await Promise.all([
       query("SELECT COUNT(*)::int AS count FROM anonymous_sessions WHERE banned=FALSE AND last_seen >= NOW() - INTERVAL '2 minutes'"),
-      query("SELECT COUNT(*)::int AS count FROM match_queue WHERE queued_at >= NOW() - INTERVAL '20 seconds'")
+      query("SELECT COUNT(*)::int AS count FROM match_queue WHERE queued_at >= NOW() - INTERVAL '20 seconds'"),
+      query("SELECT theme, COUNT(*)::int AS count FROM match_queue WHERE queued_at >= NOW() - INTERVAL '20 seconds' GROUP BY theme")
     ]);
-    res.json({ online: onlineRes.rows[0].count, waiting: waitingRes.rows[0].count });
-  } catch { res.json({ online: 0, waiting: 0 }); }
+    const waitingByTheme = Object.fromEntries(themeRes.rows.map(r => [r.theme, r.count]));
+    res.json({ online: onlineRes.rows[0].count, waiting: waitingRes.rows[0].count, waitingByTheme });
+  } catch { res.json({ online: 0, waiting: 0, waitingByTheme: {} }); }
 });
 
 router.post('/session', async (req, res) => {
@@ -406,7 +420,7 @@ router.post('/session', async (req, res) => {
 });
 
 router.post('/match/find', requireSession, async (req, res) => {
-  try { res.json(await findOrQueueMatch(req.sessionId)); }
+  try { res.json(await findOrQueueMatch(req.sessionId, req.body?.theme)); }
   catch (e) { console.error('match/find:', e); res.status(500).json({ error: 'Erreur de recherche.' }); }
 });
 
@@ -419,12 +433,12 @@ router.get('/match/status', requireSession, async (req, res) => {
         'SELECT id, sender_session_id AS sender, body AS text, sent_at AS "sentAt" FROM chat_messages WHERE conversation_id=$1 ORDER BY sent_at ASC LIMIT 100',
         [active.id]
       );
-      return res.json({ status: 'chatting', roomId: active.id, messages: msgs.rows });
+      return res.json({ status: 'chatting', roomId: active.id, theme: active.theme || 'general', messages: msgs.rows });
     }
-    const q = await query("SELECT 1 FROM match_queue WHERE session_id=$1 AND queued_at >= NOW() - INTERVAL '20 seconds'", [req.sessionId]);
+    const q = await query("SELECT theme FROM match_queue WHERE session_id=$1 AND queued_at >= NOW() - INTERVAL '20 seconds'", [req.sessionId]);
     if (q.rowCount) {
       await query('UPDATE match_queue SET queued_at=NOW() WHERE session_id=$1', [req.sessionId]);
-      return res.json({ status: 'waiting' });
+      return res.json({ status: 'waiting', theme: q.rows[0].theme || 'general' });
     }
     res.json({ status: 'idle' });
   } catch (e) { console.error('match/status:', e); res.status(500).json({ error: 'Erreur de statut.' }); }
@@ -452,7 +466,7 @@ router.post('/chat/message', requireSession, async (req, res) => {
 router.post('/chat/next', requireSession, async (req, res) => {
   try {
     await endActiveConversation(req.sessionId, 'next');
-    const result = await findOrQueueMatch(req.sessionId);
+    const result = await findOrQueueMatch(req.sessionId, req.body?.theme);
     res.json(result);
   } catch (e) { console.error('chat/next:', e); res.status(500).json({ error: 'Impossible de passer au suivant.' }); }
 });
