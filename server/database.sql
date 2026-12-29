@@ -82,6 +82,20 @@ CREATE TABLE IF NOT EXISTS session_credits (
   balance INTEGER NOT NULL DEFAULT 0 CHECK (balance >= 0),
   updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
 );
+CREATE TABLE IF NOT EXISTS call_sessions (
+  id UUID PRIMARY KEY,
+  conversation_id UUID NOT NULL REFERENCES conversations(id) ON DELETE CASCADE,
+  initiator_session_id UUID NOT NULL REFERENCES anonymous_sessions(id),
+  recipient_session_id UUID NOT NULL REFERENCES anonymous_sessions(id),
+  status TEXT NOT NULL DEFAULT 'ringing' CHECK (status IN ('ringing','active','paused_payment','ended')),
+  started_at TIMESTAMPTZ,
+  free_until TIMESTAMPTZ,
+  extended BOOLEAN NOT NULL DEFAULT FALSE,
+  applied_price INTEGER NOT NULL DEFAULT 0 CHECK (applied_price >= 0),
+  payment_id UUID REFERENCES payments(id),
+  ended_at TIMESTAMPTZ,
+  created_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+);
 CREATE TABLE IF NOT EXISTS app_settings (
   key TEXT PRIMARY KEY,
   value TEXT NOT NULL,

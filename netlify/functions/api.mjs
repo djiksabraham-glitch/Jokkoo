@@ -41,6 +41,7 @@ const DATA_RETENTION_DAYS = Math.max(1, Number(process.env.DATA_RETENTION_DAYS |
 let initialized = false;
 let initPromise = null;
 let price = Math.max(0, Number(process.env.CONTACT_PRICE_FCFA || 500));
+let callPrice = Math.max(0, Number(process.env.CALL_EXTENSION_PRICE_FCFA || 500));
 let paymentsEnabled = false;
 let adminPasswordHash = null;
 
@@ -107,6 +108,18 @@ async function ensureInitialized() {
           session_id UUID PRIMARY KEY REFERENCES anonymous_sessions(id) ON DELETE CASCADE,
           balance INTEGER NOT NULL DEFAULT 0 CHECK (balance >= 0), updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
         );
+        CREATE TABLE IF NOT EXISTS call_sessions (
+          id UUID PRIMARY KEY,
+          conversation_id UUID NOT NULL REFERENCES conversations(id) ON DELETE CASCADE,
+          initiator_session_id UUID NOT NULL REFERENCES anonymous_sessions(id),
+          recipient_session_id UUID NOT NULL REFERENCES anonymous_sessions(id),
+          status TEXT NOT NULL DEFAULT 'ringing' CHECK (status IN ('ringing','active','paused_payment','ended')),
+          started_at TIMESTAMPTZ, free_until TIMESTAMPTZ,
+          extended BOOLEAN NOT NULL DEFAULT FALSE,
+          applied_price INTEGER NOT NULL DEFAULT 0 CHECK (applied_price >= 0),
+          payment_id UUID REFERENCES payments(id),
+          ended_at TIMESTAMPTZ, created_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+        );
         CREATE TABLE IF NOT EXISTS app_settings (key TEXT PRIMARY KEY, value TEXT NOT NULL, updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW());
         CREATE TABLE IF NOT EXISTS price_history (id BIGSERIAL PRIMARY KEY, old_price INTEGER, new_price INTEGER NOT NULL CHECK (new_price >= 0), changed_at TIMESTAMPTZ NOT NULL DEFAULT NOW());
         CREATE TABLE IF NOT EXISTS analytics_events (id BIGSERIAL PRIMARY KEY, event_type TEXT NOT NULL, session_id UUID REFERENCES anonymous_sessions(id) ON DELETE SET NULL, metadata JSONB NOT NULL DEFAULT '{}'::jsonb, created_at TIMESTAMPTZ NOT NULL DEFAULT NOW());
@@ -115,6 +128,9 @@ async function ensureInitialized() {
       const setting = await query("SELECT value FROM app_settings WHERE key='contact_price_fcfa'");
       if (setting.rowCount) price = Number(setting.rows[0].value);
       else await query("INSERT INTO app_settings(key,value) VALUES('contact_price_fcfa',$1) ON CONFLICT(key) DO NOTHING", [String(price)]);
+      const callSetting = await query("SELECT value FROM app_settings WHERE key='call_extension_price_fcfa'");
+      if (callSetting.rowCount) callPrice = Number(callSetting.rows[0].value);
+      else await query("INSERT INTO app_settings(key,value) VALUES('call_extension_price_fcfa',$1) ON CONFLICT(key) DO NOTHING", [String(callPrice)]);
       const paySetting = await query("SELECT value FROM app_settings WHERE key='payments_enabled'");
       if (paySetting.rowCount) paymentsEnabled = paySetting.rows[0].value === 'true';
       else await query("INSERT INTO app_settings(key,value) VALUES('payments_enabled',$1) ON CONFLICT(key) DO NOTHING", [String(paymentsEnabled)]);
@@ -131,9 +147,10 @@ async function ensureInitialized() {
 }
 
 async function refreshSettings() {
-  const r = await query("SELECT key, value FROM app_settings WHERE key IN ('contact_price_fcfa','payments_enabled','admin_password_hash')");
+  const r = await query("SELECT key, value FROM app_settings WHERE key IN ('contact_price_fcfa','call_extension_price_fcfa','payments_enabled','admin_password_hash')");
   for (const row of r.rows) {
     if (row.key === 'contact_price_fcfa') price = Number(row.value);
+    if (row.key === 'call_extension_price_fcfa') callPrice = Number(row.value);
     if (row.key === 'payments_enabled') paymentsEnabled = row.value === 'true';
     if (row.key === 'admin_password_hash') adminPasswordHash = row.value;
   }
@@ -215,6 +232,7 @@ async function endActiveConversation(sessionId, reason = 'ended', initiatorReaso
   const conv = await getActiveConversation(sessionId);
   if (!conv) return null;
   await query("UPDATE conversations SET status='ended', ended_at=NOW() WHERE id=$1 AND status='active'", [conv.id]);
+  await query("UPDATE call_sessions SET status='ended', ended_at=NOW() WHERE conversation_id=$1 AND status <> 'ended'", [conv.id]);
   const partnerId = conv.participant_one === sessionId ? conv.participant_two : conv.participant_one;
   await Promise.all([
     broadcastRealtime(`jokkoo:user:${sessionId}`, 'chat:ended', { roomId: conv.id, reason: initiatorReason || reason }),
@@ -339,6 +357,18 @@ app.post(['/api/payments/webhook/:provider', '/payments/webhook/:provider'], exp
         [payment.id]
       );
       if (reqRes.rowCount) await emitShareRequestUpdate(reqRes.rows[0]);
+      const callRes = await query(
+        `UPDATE call_sessions SET extended=TRUE, status='active'
+         WHERE payment_id=$1 AND status <> 'ended' RETURNING *`,
+        [payment.id]
+      );
+      if (callRes.rowCount) {
+        const c = callRes.rows[0];
+        await Promise.all([
+          broadcastRealtime(`jokkoo:user:${c.initiator_session_id}`, 'call:extended', { callId: c.id }),
+          broadcastRealtime(`jokkoo:user:${c.recipient_session_id}`, 'call:extended', { callId: c.id })
+        ]);
+      }
       await logEvent('payment_confirmed', payment.payer_session_id, { paymentId: payment.id, provider, amount: payment.amount });
     } else if (event.status === 'failed') {
       await query("UPDATE payments SET status='failed' WHERE id=$1 AND status='pending'", [payment.id]);
@@ -504,7 +534,149 @@ router.post('/chat/block', requireSession, async (req, res) => {
 
 router.get('/payments/config', async (_req, res) => {
   await refreshSettings();
-  res.json({ paymentsEnabled, price, currency: 'XOF', providers: getProvidersStatus() });
+  res.json({ paymentsEnabled, price, callPrice, currency: 'XOF', providers: getProvidersStatus() });
+});
+
+router.post('/call/request', requireSession, async (req, res) => {
+  const conv = await getActiveConversation(req.sessionId);
+  if (!conv) return res.status(400).json({ error: 'Aucune conversation active.' });
+  const partnerId = conv.participant_one === req.sessionId ? conv.participant_two : conv.participant_one;
+  try {
+    const existing = await query(
+      "SELECT * FROM call_sessions WHERE conversation_id=$1 AND status IN ('ringing','active','paused_payment') ORDER BY created_at DESC LIMIT 1",
+      [conv.id]
+    );
+    if (existing.rowCount) {
+      return res.json({ call: existing.rows[0] });
+    }
+    const callId = crypto.randomUUID();
+    const inserted = await query(
+      `INSERT INTO call_sessions(id, conversation_id, initiator_session_id, recipient_session_id, status, applied_price)
+       VALUES($1,$2,$3,$4,'ringing',$5) RETURNING *`,
+      [callId, conv.id, req.sessionId, partnerId, callPrice]
+    );
+    await broadcastRealtime(`jokkoo:user:${partnerId}`, 'call:incoming', {
+      callId, conversationId: conv.id, initiatorId: req.sessionId
+    });
+    res.json({ call: inserted.rows[0] });
+  } catch (e) { console.error('call/request:', e); res.status(500).json({ error: 'Impossible de lancer l’appel.' }); }
+});
+
+router.post('/call/accept', requireSession, async (req, res) => {
+  const callId = String(req.body?.callId || '');
+  if (!callId) return res.status(400).json({ error: 'Appel invalide.' });
+  try {
+    const r = await query(
+      `UPDATE call_sessions
+       SET status='active', started_at=NOW(), free_until=NOW() + INTERVAL '2 minutes'
+       WHERE id=$1 AND recipient_session_id=$2 AND status='ringing'
+       RETURNING *`,
+      [callId, req.sessionId]
+    );
+    if (!r.rowCount) return res.status(404).json({ error: 'Appel introuvable ou déjà terminé.' });
+    const call = r.rows[0];
+    const payload = { callId: call.id, freeUntil: call.free_until, extended: call.extended };
+    await Promise.all([
+      broadcastRealtime(`jokkoo:user:${call.initiator_session_id}`, 'call:started', payload),
+      broadcastRealtime(`jokkoo:user:${call.recipient_session_id}`, 'call:started', payload)
+    ]);
+    res.json({ call });
+  } catch (e) { console.error('call/accept:', e); res.status(500).json({ error: 'Impossible d’accepter l’appel.' }); }
+});
+
+router.post('/call/end', requireSession, async (req, res) => {
+  const callId = String(req.body?.callId || '');
+  try {
+    const r = callId
+      ? await query(
+          "UPDATE call_sessions SET status='ended', ended_at=NOW() WHERE id=$1 AND (initiator_session_id=$2 OR recipient_session_id=$2) AND status <> 'ended' RETURNING *",
+          [callId, req.sessionId]
+        )
+      : await query(
+          "UPDATE call_sessions SET status='ended', ended_at=NOW() WHERE (initiator_session_id=$1 OR recipient_session_id=$1) AND status <> 'ended' RETURNING *",
+          [req.sessionId]
+        );
+    if (r.rowCount) {
+      const c = r.rows[0];
+      await Promise.all([
+        broadcastRealtime(`jokkoo:user:${c.initiator_session_id}`, 'call:ended', { callId: c.id }),
+        broadcastRealtime(`jokkoo:user:${c.recipient_session_id}`, 'call:ended', { callId: c.id })
+      ]);
+    }
+    res.json({ ok: true });
+  } catch (e) { console.error('call/end:', e); res.status(500).json({ error: 'Erreur fin d’appel.' }); }
+});
+
+router.post('/call/extend', requireSession, async (req, res) => {
+  await refreshSettings();
+  const callId = String(req.body?.callId || '');
+  const provider = String(req.body?.provider || '').toLowerCase();
+  if (!callId) return res.status(400).json({ error: 'Appel invalide.' });
+  if (!paymentsEnabled) {
+    return res.status(503).json({ error: 'Les paiements sont actuellement désactivés par l’administrateur.' });
+  }
+  try {
+    const r = await query(
+      "SELECT * FROM call_sessions WHERE id=$1 AND (initiator_session_id=$2 OR recipient_session_id=$2) AND status <> 'ended'",
+      [callId, req.sessionId]
+    );
+    if (!r.rowCount) return res.status(404).json({ error: 'Appel introuvable ou terminé.' });
+    const call = r.rows[0];
+    if (call.extended) return res.json({ extended: true, call });
+
+    const appliedPrice = callPrice;
+    const creditRes = await query('SELECT balance FROM session_credits WHERE session_id=$1', [req.sessionId]);
+    const creditBalance = creditRes.rows[0]?.balance || 0;
+
+    if (appliedPrice === 0 || creditBalance >= appliedPrice) {
+      const client = await pool.connect();
+      try {
+        await client.query('BEGIN');
+        if (appliedPrice > 0) {
+          const debited = await client.query(
+            'UPDATE session_credits SET balance = balance - $1, updated_at=NOW() WHERE session_id=$2 AND balance >= $1 RETURNING balance',
+            [appliedPrice, req.sessionId]
+          );
+          if (!debited.rowCount) throw new Error('Crédit insuffisant.');
+        }
+        const updated = await client.query(
+          "UPDATE call_sessions SET extended=TRUE, status='active', applied_price=$2 WHERE id=$1 RETURNING *",
+          [call.id, appliedPrice]
+        );
+        await client.query('COMMIT');
+        await Promise.all([
+          broadcastRealtime(`jokkoo:user:${call.initiator_session_id}`, 'call:extended', { callId: call.id }),
+          broadcastRealtime(`jokkoo:user:${call.recipient_session_id}`, 'call:extended', { callId: call.id })
+        ]);
+        return res.json({ extended: true, call: updated.rows[0], usedCredit: appliedPrice > 0 });
+      } catch (err) {
+        await client.query('ROLLBACK');
+        throw err;
+      } finally { client.release(); }
+    }
+
+    if (!['wave', 'orange_money'].includes(provider)) {
+      return res.status(400).json({ error: 'Choisis un moyen de paiement valide (Wave ou Orange Money).' });
+    }
+    const paymentId = crypto.randomUUID();
+    await query(
+      `INSERT INTO payments(id, conversation_id, payer_session_id, amount, currency, status, provider, idempotency_key, metadata)
+       VALUES($1,$2,$3,$4,'XOF','pending',$5,$6,$7)`,
+      [paymentId, call.conversation_id, req.sessionId, appliedPrice, provider, crypto.randomUUID(), JSON.stringify({ type: 'call_extension', callId: call.id })]
+    );
+    try {
+      const initResult = await initiateProviderPayment({
+        provider, amount: appliedPrice, currency: 'XOF', paymentId, shareRequestId: call.id, description: 'Jokkoo - Prolongation appel audio'
+      });
+      await query('UPDATE payments SET provider_reference=$1 WHERE id=$2', [initResult.providerReference, paymentId]);
+      await query("UPDATE call_sessions SET payment_id=$1, applied_price=$2, status='paused_payment' WHERE id=$3", [paymentId, appliedPrice, call.id]);
+      return res.json({ paymentId, checkoutUrl: initResult.checkoutUrl });
+    } catch (providerErr) {
+      await query("UPDATE payments SET status='failed', metadata=$2 WHERE id=$1", [paymentId, JSON.stringify({ error: providerErr.message })]);
+      const code = providerErr instanceof ProviderNotConfiguredError ? 503 : 502;
+      return res.status(code).json({ error: providerErr.message });
+    }
+  } catch (e) { console.error('call/extend:', e); res.status(500).json({ error: 'Impossible de prolonger l’appel.' }); }
 });
 
 router.get('/session/credit', requireSession, async (req, res) => {
@@ -689,7 +861,7 @@ router.get('/admin/stats', requireAdmin, async (_req, res) => {
       online: onlineRes.rows[0].count, waiting: waitingRes.rows[0].count, chatting: activeConv.rows[0].count * 2,
       conversations: conv.rows[0].total, conversationsToday: counts.rows[0].conversations_today,
       reports: reportCount.rows[0].count, payments: paymentCount.rows[0].count, revenue: revenue.rows[0].revenue,
-      price, paymentsEnabled, activeBans: bans.rows[0].count,
+      price, callPrice, paymentsEnabled, activeBans: bans.rows[0].count,
       visitorsToday: analytics.rows[0].visitors_today, visitorsWeek: analytics.rows[0].visitors_week, visitorsMonth: analytics.rows[0].visitors_month
     });
   } catch (e) { console.error(e); res.status(500).json({ error: 'Erreur de lecture des statistiques.' }); }
@@ -783,14 +955,19 @@ router.get('/admin/pricing-history', requireAdmin, async (_req, res) => {
 
 router.put('/admin/pricing', requireAdmin, async (req, res) => {
   await refreshSettings();
-  const next = Number(req.body?.price);
-  if (!Number.isInteger(next) || next < 0 || next > 1000000) return res.status(400).json({ error: 'Prix invalide.' });
+  const next = req.body?.price !== undefined ? Number(req.body.price) : price;
+  const nextCall = req.body?.callPrice !== undefined ? Number(req.body.callPrice) : callPrice;
+  if (!Number.isInteger(next) || next < 0 || next > 1000000 || !Number.isInteger(nextCall) || nextCall < 0 || nextCall > 1000000) {
+    return res.status(400).json({ error: 'Prix invalide.' });
+  }
   try {
     const previous = price;
     await query("INSERT INTO app_settings(key,value) VALUES('contact_price_fcfa',$1) ON CONFLICT(key) DO UPDATE SET value=EXCLUDED.value,updated_at=NOW()", [String(next)]);
+    await query("INSERT INTO app_settings(key,value) VALUES('call_extension_price_fcfa',$1) ON CONFLICT(key) DO UPDATE SET value=EXCLUDED.value,updated_at=NOW()", [String(nextCall)]);
     if (previous !== next) await query('INSERT INTO price_history(old_price, new_price) VALUES($1,$2)', [previous, next]);
     price = next;
-    res.json({ price });
+    callPrice = nextCall;
+    res.json({ price, callPrice });
   } catch { res.status(500).json({ error: 'Impossible de sauvegarder le prix.' }); }
 });
 
