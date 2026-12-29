@@ -65,15 +65,19 @@ async function ensureInitialized() {
         CREATE TABLE IF NOT EXISTS match_queue (
           session_id UUID PRIMARY KEY REFERENCES anonymous_sessions(id) ON DELETE CASCADE,
           theme TEXT NOT NULL DEFAULT 'general',
+          mode TEXT NOT NULL DEFAULT 'chat',
           queued_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
         );
         ALTER TABLE match_queue ADD COLUMN IF NOT EXISTS theme TEXT NOT NULL DEFAULT 'general';
+        ALTER TABLE match_queue ADD COLUMN IF NOT EXISTS mode TEXT NOT NULL DEFAULT 'chat';
         CREATE TABLE IF NOT EXISTS conversations (
           id UUID PRIMARY KEY, participant_one UUID NOT NULL REFERENCES anonymous_sessions(id), participant_two UUID NOT NULL REFERENCES anonymous_sessions(id),
           theme TEXT NOT NULL DEFAULT 'general',
+          mode TEXT NOT NULL DEFAULT 'chat',
           started_at TIMESTAMPTZ NOT NULL DEFAULT NOW(), ended_at TIMESTAMPTZ, status TEXT NOT NULL DEFAULT 'active' CHECK (status IN ('active','ended','interrupted'))
         );
         ALTER TABLE conversations ADD COLUMN IF NOT EXISTS theme TEXT NOT NULL DEFAULT 'general';
+        ALTER TABLE conversations ADD COLUMN IF NOT EXISTS mode TEXT NOT NULL DEFAULT 'chat';
         CREATE INDEX IF NOT EXISTS conversations_started_at_idx ON conversations(started_at);
         CREATE TABLE IF NOT EXISTS chat_messages (
           id UUID PRIMARY KEY, conversation_id UUID NOT NULL REFERENCES conversations(id) ON DELETE CASCADE,
@@ -265,6 +269,7 @@ async function findOrQueueMatch(sessionId, rawTheme = 'general') {
        FROM match_queue q
        JOIN anonymous_sessions s ON s.id = q.session_id
        WHERE q.session_id <> $1
+         AND q.mode = 'chat'
          AND q.theme = $2
          AND s.banned = FALSE
          AND (s.suspended_until IS NULL OR s.suspended_until <= NOW())
@@ -285,7 +290,8 @@ async function findOrQueueMatch(sessionId, rawTheme = 'general') {
 
     if (!candidate.rowCount) {
       await client.query(
-        'INSERT INTO match_queue(session_id, theme, queued_at) VALUES($1, $2, NOW()) ON CONFLICT(session_id) DO UPDATE SET theme=EXCLUDED.theme, queued_at=NOW()',
+        `INSERT INTO match_queue(session_id, theme, mode, queued_at) VALUES($1, $2, 'chat', NOW())
+         ON CONFLICT(session_id) DO UPDATE SET theme=EXCLUDED.theme, mode='chat', queued_at=NOW()`,
         [sessionId, theme]
       );
       await client.query('COMMIT');
@@ -296,7 +302,7 @@ async function findOrQueueMatch(sessionId, rawTheme = 'general') {
     await client.query('DELETE FROM match_queue WHERE session_id = ANY($1::uuid[])', [[sessionId, partnerId]]);
     const roomId = crypto.randomUUID();
     await client.query(
-      'INSERT INTO conversations(id, participant_one, participant_two, theme) VALUES($1,$2,$3,$4)',
+      `INSERT INTO conversations(id, participant_one, participant_two, theme, mode) VALUES($1,$2,$3,$4,'chat')`,
       [roomId, sessionId, partnerId, theme]
     );
     await client.query('COMMIT');
@@ -430,7 +436,7 @@ router.get('/public/stats', async (_req, res) => {
     const [onlineRes, waitingRes, themeRes] = await Promise.all([
       query("SELECT COUNT(*)::int AS count FROM anonymous_sessions WHERE banned=FALSE AND last_seen >= NOW() - INTERVAL '2 minutes'"),
       query("SELECT COUNT(*)::int AS count FROM match_queue WHERE queued_at >= NOW() - INTERVAL '20 seconds'"),
-      query("SELECT theme, COUNT(*)::int AS count FROM match_queue WHERE queued_at >= NOW() - INTERVAL '20 seconds' GROUP BY theme")
+      query("SELECT theme, COUNT(*)::int AS count FROM match_queue WHERE mode='chat' AND queued_at >= NOW() - INTERVAL '20 seconds' GROUP BY theme")
     ]);
     const waitingByTheme = Object.fromEntries(themeRes.rows.map(r => [r.theme, r.count]));
     res.json({ online: onlineRes.rows[0].count, waiting: waitingRes.rows[0].count, waitingByTheme });
@@ -537,56 +543,127 @@ router.get('/payments/config', async (_req, res) => {
   res.json({ paymentsEnabled, price, callPrice, currency: 'XOF', providers: getProvidersStatus() });
 });
 
-router.post('/call/request', requireSession, async (req, res) => {
-  const conv = await getActiveConversation(req.sessionId);
-  if (!conv) return res.status(400).json({ error: 'Aucune conversation active.' });
-  const partnerId = conv.participant_one === req.sessionId ? conv.participant_two : conv.participant_one;
+router.post('/call/match', requireSession, async (req, res) => {
+  await refreshSettings();
+  await query('UPDATE anonymous_sessions SET last_seen=NOW() WHERE id=$1', [req.sessionId]);
+  await endActiveConversation(req.sessionId, 'ended');
+
+  const client = await pool.connect();
   try {
-    const existing = await query(
-      "SELECT * FROM call_sessions WHERE conversation_id=$1 AND status IN ('ringing','active','paused_payment') ORDER BY created_at DESC LIMIT 1",
-      [conv.id]
+    await client.query('BEGIN');
+    await client.query("DELETE FROM match_queue WHERE queued_at < NOW() - INTERVAL '20 seconds'");
+    await client.query('DELETE FROM match_queue WHERE session_id=$1', [req.sessionId]);
+
+    const candidate = await client.query(
+      `SELECT q.session_id
+       FROM match_queue q
+       JOIN anonymous_sessions s ON s.id = q.session_id
+       WHERE q.session_id <> $1
+         AND q.mode = 'call'
+         AND s.banned = FALSE
+         AND (s.suspended_until IS NULL OR s.suspended_until <= NOW())
+         AND NOT EXISTS (
+           SELECT 1 FROM conversations c
+           WHERE c.status='active' AND (c.participant_one=q.session_id OR c.participant_two=q.session_id)
+         )
+         AND NOT EXISTS (
+           SELECT 1 FROM session_blocks b
+           WHERE (b.blocker_session_id=$1 AND b.blocked_session_id=q.session_id)
+              OR (b.blocker_session_id=q.session_id AND b.blocked_session_id=$1)
+         )
+       ORDER BY q.queued_at ASC
+       LIMIT 1
+       FOR UPDATE OF q SKIP LOCKED`,
+      [req.sessionId]
     );
-    if (existing.rowCount) {
-      return res.json({ call: existing.rows[0] });
+
+    if (!candidate.rowCount) {
+      await client.query(
+        `INSERT INTO match_queue(session_id, theme, mode, queued_at) VALUES($1, 'call', 'call', NOW())
+         ON CONFLICT(session_id) DO UPDATE SET theme='call', mode='call', queued_at=NOW()`,
+        [req.sessionId]
+      );
+      await client.query('COMMIT');
+      return res.json({ status: 'waiting' });
     }
+
+    const partnerId = candidate.rows[0].session_id;
+    await client.query('DELETE FROM match_queue WHERE session_id = ANY($1::uuid[])', [[req.sessionId, partnerId]]);
+    const roomId = crypto.randomUUID();
     const callId = crypto.randomUUID();
-    const inserted = await query(
-      `INSERT INTO call_sessions(id, conversation_id, initiator_session_id, recipient_session_id, status, applied_price)
-       VALUES($1,$2,$3,$4,'ringing',$5) RETURNING *`,
-      [callId, conv.id, req.sessionId, partnerId, callPrice]
+    await client.query(
+      `INSERT INTO conversations(id, participant_one, participant_two, theme, mode) VALUES($1,$2,$3,'call','call')`,
+      [roomId, req.sessionId, partnerId]
     );
-    await broadcastRealtime(`jokkoo:user:${partnerId}`, 'call:incoming', {
-      callId, conversationId: conv.id, initiatorId: req.sessionId
+    const insertedCall = await client.query(
+      `INSERT INTO call_sessions(id, conversation_id, initiator_session_id, recipient_session_id, status, started_at, free_until, applied_price)
+       VALUES($1,$2,$3,$4,'active',NOW(),NOW() + INTERVAL '2 minutes',$5) RETURNING *`,
+      [callId, roomId, req.sessionId, partnerId, callPrice]
+    );
+    await client.query('COMMIT');
+
+    const callRow = insertedCall.rows[0];
+    await Promise.all([
+      logEvent('call_started', req.sessionId, { conversationId: roomId, callId }),
+      logEvent('call_started', partnerId, { conversationId: roomId, callId }),
+      broadcastRealtime(`jokkoo:user:${partnerId}`, 'call:matched', {
+        roomId, callId, freeUntil: callRow.free_until, extended: false, isInitiator: false
+      })
+    ]);
+    return res.json({
+      status: 'active',
+      roomId,
+      callId,
+      freeUntil: callRow.free_until,
+      extended: false,
+      isInitiator: true
     });
-    res.json({ call: inserted.rows[0] });
-  } catch (e) { console.error('call/request:', e); res.status(500).json({ error: 'Impossible de lancer l’appel.' }); }
+  } catch (err) {
+    await client.query('ROLLBACK');
+    console.error('call/match:', err);
+    res.status(500).json({ error: 'Impossible de rejoindre le salon d’appel.' });
+  } finally {
+    client.release();
+  }
 });
 
-router.post('/call/accept', requireSession, async (req, res) => {
-  const callId = String(req.body?.callId || '');
-  if (!callId) return res.status(400).json({ error: 'Appel invalide.' });
+router.get('/call/status', requireSession, async (req, res) => {
   try {
+    await query('UPDATE anonymous_sessions SET last_seen=NOW() WHERE id=$1', [req.sessionId]);
     const r = await query(
-      `UPDATE call_sessions
-       SET status='active', started_at=NOW(), free_until=NOW() + INTERVAL '2 minutes'
-       WHERE id=$1 AND recipient_session_id=$2 AND status='ringing'
-       RETURNING *`,
-      [callId, req.sessionId]
+      `SELECT cs.*, c.status AS conv_status
+       FROM call_sessions cs
+       JOIN conversations c ON c.id = cs.conversation_id
+       WHERE (cs.initiator_session_id=$1 OR cs.recipient_session_id=$1)
+         AND cs.status IN ('active','paused_payment')
+         AND c.status = 'active'
+       ORDER BY cs.created_at DESC LIMIT 1`,
+      [req.sessionId]
     );
-    if (!r.rowCount) return res.status(404).json({ error: 'Appel introuvable ou déjà terminé.' });
-    const call = r.rows[0];
-    const payload = { callId: call.id, freeUntil: call.free_until, extended: call.extended };
-    await Promise.all([
-      broadcastRealtime(`jokkoo:user:${call.initiator_session_id}`, 'call:started', payload),
-      broadcastRealtime(`jokkoo:user:${call.recipient_session_id}`, 'call:started', payload)
-    ]);
-    res.json({ call });
-  } catch (e) { console.error('call/accept:', e); res.status(500).json({ error: 'Impossible d’accepter l’appel.' }); }
+    if (r.rowCount) {
+      const c = r.rows[0];
+      return res.json({
+        status: c.status,
+        roomId: c.conversation_id,
+        callId: c.id,
+        freeUntil: c.free_until,
+        extended: c.extended,
+        isInitiator: c.initiator_session_id === req.sessionId
+      });
+    }
+    const q = await query("SELECT 1 FROM match_queue WHERE session_id=$1 AND mode='call' AND queued_at >= NOW() - INTERVAL '20 seconds'", [req.sessionId]);
+    if (q.rowCount) {
+      await query('UPDATE match_queue SET queued_at=NOW() WHERE session_id=$1', [req.sessionId]);
+      return res.json({ status: 'waiting' });
+    }
+    res.json({ status: 'idle' });
+  } catch (e) { console.error('call/status:', e); res.status(500).json({ error: 'Erreur statut appel.' }); }
 });
 
 router.post('/call/end', requireSession, async (req, res) => {
   const callId = String(req.body?.callId || '');
   try {
+    await query('DELETE FROM match_queue WHERE session_id=$1', [req.sessionId]);
     const r = callId
       ? await query(
           "UPDATE call_sessions SET status='ended', ended_at=NOW() WHERE id=$1 AND (initiator_session_id=$2 OR recipient_session_id=$2) AND status <> 'ended' RETURNING *",
@@ -598,9 +675,11 @@ router.post('/call/end', requireSession, async (req, res) => {
         );
     if (r.rowCount) {
       const c = r.rows[0];
+      await query("UPDATE conversations SET status='ended', ended_at=NOW() WHERE id=$1 AND status='active'", [c.conversation_id]);
+      const partnerId = c.initiator_session_id === req.sessionId ? c.recipient_session_id : c.initiator_session_id;
       await Promise.all([
-        broadcastRealtime(`jokkoo:user:${c.initiator_session_id}`, 'call:ended', { callId: c.id }),
-        broadcastRealtime(`jokkoo:user:${c.recipient_session_id}`, 'call:ended', { callId: c.id })
+        broadcastRealtime(`jokkoo:user:${req.sessionId}`, 'call:ended', { callId: c.id, self: true }),
+        broadcastRealtime(`jokkoo:user:${partnerId}`, 'call:ended', { callId: c.id, reason: 'partner_left' })
       ]);
     }
     res.json({ ok: true });

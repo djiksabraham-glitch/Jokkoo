@@ -64,5 +64,10 @@
 .theme-count{font-size:9px;padding:2px 6px;border-radius:10px;background:#45e0a122;color:#67dca9;white-space:nowrap}
 [data-theme="light"] .theme-chip{background:rgba(20,18,40,.03);border-color:rgba(20,18,40,.12)}
 [data-theme="light"] .theme-chip.active{background:rgba(140,101,245,.12);border-color:#8c65f5}
-.call-bar{display:flex;align-items:center;justify-content:space-between;gap:10px;flex-wrap:wrap;padding:10px 18px;border-bottom:1px solid var(--line);background:linear-gradient(90deg,#8c65f518,#45e0a112);font-size:12px}
+.call-entry-btn{padding:15px 18px;font-size:13px;border-radius:12px;border-color:#9b7bff66;color:#d6c8ff}
+.call-room-card{min-height:460px;border:1px solid var(--line);border-radius:18px;background:#0e0d19;padding:34px 22px;display:grid;place-items:center}
+.call-orb{margin:0 auto 14px}
+.call-timer{font:700 42px 'Space Grotesk';letter-spacing:-1px;margin:8px 0;color:#67dca9}
+[data-theme="light"] .call-room-card{background:#ffffff;border-color:rgba(20,18,40,.12)}
+[data-theme="light"] .call-entry-btn{color:#4d389e}
 @media(max-width:560px){.theme-grid{grid-template-columns:1fr}}

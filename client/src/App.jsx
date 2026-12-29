@@ -412,72 +412,10 @@ function Chat({ session, onClose, online, waiting, waitingByTheme = {} }) {
   const [contactInput,setContactInput]=useState('');
   const [payBusy,setPayBusy]=useState(false);
   const [payError,setPayError]=useState('');
-  const [callState,setCallState]=useState('idle'); // idle | calling | incoming | active | paused_payment
-  const [callId,setCallId]=useState(null);
-  const [callExtended,setCallExtended]=useState(false);
-  const [callSecondsLeft,setCallSecondsLeft]=useState(120);
-  const [callMuted,setCallMuted]=useState(false);
-  const [callPayModal,setCallPayModal]=useState(false);
-  const [callError,setCallError]=useState('');
   const messagesRef=useRef(null);
   const roomChannelRef=useRef(null);
   const lastTypingSentRef=useRef(0);
   const typingTimerRef=useRef(null);
-  const pcRef=useRef(null);
-  const localStreamRef=useRef(null);
-  const remoteAudioRef=useRef(null);
-  const freeUntilRef=useRef(null);
-  const isCallerRef=useRef(false);
-
-  function cleanupWebRTC() {
-    if (pcRef.current) {
-      try { pcRef.current.close(); } catch {}
-      pcRef.current = null;
-    }
-    if (localStreamRef.current) {
-      localStreamRef.current.getTracks().forEach(t => t.stop());
-      localStreamRef.current = null;
-    }
-    if (remoteAudioRef.current) {
-      remoteAudioRef.current.srcObject = null;
-    }
-    freeUntilRef.current = null;
-    isCallerRef.current = false;
-    setCallMuted(false);
-  }
-
-  async function setupPeerConnection(isInitiator) {
-    cleanupWebRTC();
-    isCallerRef.current = isInitiator;
-    const stream = await navigator.mediaDevices.getUserMedia({ audio: true });
-    localStreamRef.current = stream;
-    const pc = new RTCPeerConnection({ iceServers: [{ urls: 'stun:stun.l.google.com:19302' }] });
-    pcRef.current = pc;
-    stream.getTracks().forEach(track => pc.addTrack(track, stream));
-    pc.ontrack = event => {
-      if (remoteAudioRef.current) {
-        remoteAudioRef.current.srcObject = event.streams[0];
-      }
-    };
-    pc.onicecandidate = event => {
-      if (event.candidate && roomChannelRef.current) {
-        roomChannelRef.current.send({
-          type: 'broadcast',
-          event: 'webrtc:ice',
-          payload: { sender: session.sessionId, candidate: event.candidate }
-        });
-      }
-    };
-    if (isInitiator && roomChannelRef.current) {
-      const offer = await pc.createOffer();
-      await pc.setLocalDescription(offer);
-      roomChannelRef.current.send({
-        type: 'broadcast',
-        event: 'webrtc:offer',
-        payload: { sender: session.sessionId, sdp: offer }
-      });
-    }
-  }
 
   async function authFetch(path, options = {}) {
     const r = await fetch(`${API}${path}`, {
@@ -542,45 +480,9 @@ function Chat({ session, onClose, online, waiting, waitingByTheme = {} }) {
         if (payload.status === 'accepted') setNotice('Consentement mutuel validé : les coordonnées ont été partagées.');
       })
       .on('broadcast', { event: 'session:banned' }, () => {
-        cleanupWebRTC();
-        setCallState('idle');
-        setCallId(null);
         setStatus('idle');
         setRoomId(null);
         setNotice('Ta session a été suspendue par la modération.');
-      })
-      .on('broadcast', { event: 'call:incoming' }, ({ payload }) => {
-        setCallId(payload.callId);
-        setCallExtended(false);
-        setCallSecondsLeft(120);
-        setCallError('');
-        setCallState('incoming');
-      })
-      .on('broadcast', { event: 'call:started' }, async ({ payload }) => {
-        setCallId(payload.callId);
-        setCallExtended(Boolean(payload.extended));
-        freeUntilRef.current = new Date(payload.freeUntil).getTime();
-        setCallSecondsLeft(Math.max(0, Math.ceil((freeUntilRef.current - Date.now()) / 1000)));
-        setCallState('active');
-        if (isCallerRef.current) {
-          try { await setupPeerConnection(true); } catch { setCallError('Micro refusé ou indisponible.'); }
-        }
-      })
-      .on('broadcast', { event: 'call:extended' }, () => {
-        setCallExtended(true);
-        setCallPayModal(false);
-        setCallState('active');
-        if (localStreamRef.current) {
-          localStreamRef.current.getAudioTracks().forEach(t => { t.enabled = !callMuted; });
-        }
-        if (remoteAudioRef.current) remoteAudioRef.current.muted = false;
-        setNotice('Appel prolongé avec succès ! Vous pouvez continuer à parler.');
-      })
-      .on('broadcast', { event: 'call:ended' }, () => {
-        cleanupWebRTC();
-        setCallState('idle');
-        setCallId(null);
-        setCallPayModal(false);
       })
       .subscribe();
     return () => { supabase.removeChannel(userCh); };
@@ -601,28 +503,6 @@ function Chat({ session, onClose, online, waiting, waitingByTheme = {} }) {
           clearTimeout(typingTimerRef.current);
           typingTimerRef.current = setTimeout(() => setTyping(false), 1800);
         }
-      })
-      .on('broadcast', { event: 'webrtc:offer' }, async ({ payload }) => {
-        if (payload?.sender === session.sessionId) return;
-        try {
-          if (!pcRef.current) await setupPeerConnection(false);
-          await pcRef.current.setRemoteDescription(new RTCSessionDescription(payload.sdp));
-          const answer = await pcRef.current.createAnswer();
-          await pcRef.current.setLocalDescription(answer);
-          roomCh.send({ type: 'broadcast', event: 'webrtc:answer', payload: { sender: session.sessionId, sdp: answer } });
-        } catch (e) { console.error('webrtc offer:', e); }
-      })
-      .on('broadcast', { event: 'webrtc:answer' }, async ({ payload }) => {
-        if (payload?.sender === session.sessionId || !pcRef.current) return;
-        try {
-          await pcRef.current.setRemoteDescription(new RTCSessionDescription(payload.sdp));
-        } catch (e) { console.error('webrtc answer:', e); }
-      })
-      .on('broadcast', { event: 'webrtc:ice' }, async ({ payload }) => {
-        if (payload?.sender === session.sessionId || !pcRef.current || !payload.candidate) return;
-        try {
-          await pcRef.current.addIceCandidate(new RTCIceCandidate(payload.candidate));
-        } catch {}
       })
       .subscribe();
     return () => {
@@ -672,26 +552,6 @@ function Chat({ session, onClose, online, waiting, waitingByTheme = {} }) {
     window.addEventListener('pagehide', onPageHide);
     return () => window.removeEventListener('pagehide', onPageHide);
   }, [status, session.token]);
-
-  useEffect(() => {
-    if (callState !== 'active' || callExtended) return;
-    const t = setInterval(() => {
-      if (!freeUntilRef.current) return;
-      const left = Math.max(0, Math.ceil((freeUntilRef.current - Date.now()) / 1000));
-      setCallSecondsLeft(left);
-      if (left <= 0) {
-        if (localStreamRef.current) {
-          localStreamRef.current.getAudioTracks().forEach(tr => { tr.enabled = false; });
-        }
-        if (remoteAudioRef.current) remoteAudioRef.current.muted = true;
-        setCallState('paused_payment');
-        openCallPayModal();
-      }
-    }, 500);
-    return () => clearInterval(t);
-  }, [callState, callExtended]);
-
-  useEffect(() => () => cleanupWebRTC(), []);
 
   useEffect(() => {
     const el = messagesRef.current;
@@ -794,82 +654,361 @@ function Chat({ session, onClose, online, waiting, waitingByTheme = {} }) {
       if (d.shareRequest) setShareRequest(d.shareRequest);
     }catch(e){ setPayError(e.message); }
   }
-  async function startCall(){
-    setCallError('');
-    try{
-      isCallerRef.current = true;
-      const d = await authFetch('/api/call/request', { method: 'POST' });
-      setCallId(d.call?.id || null);
-      setCallState('calling');
-    }catch(e){ isCallerRef.current = false; setCallError(e.message); setNotice(e.message); }
-  }
-  async function acceptCall(){
-    if (!callId) return;
-    setCallError('');
-    try{
-      await setupPeerConnection(false);
-      const d = await authFetch('/api/call/accept', { method: 'POST', body: JSON.stringify({ callId }) });
-      if (d.call?.free_until) {
-        freeUntilRef.current = new Date(d.call.free_until).getTime();
-        setCallSecondsLeft(Math.max(0, Math.ceil((freeUntilRef.current - Date.now()) / 1000)));
+  return <div className="chat-screen"><div className="chat-top"><div><div className="eyebrow">ESPACE DE DISCUSSION</div><h2>Chat anonyme</h2></div><button className="icon-btn" onClick={()=>{leave();onClose();}}><X/></button></div><div className="chat-layout"><aside className="chat-sidebar"><div className="avatar-orb"><Sparkles/></div><h3>{status==='chatting'?'Anonyme':status==='ended'?'Conversation terminée':'Prêt à rencontrer ?'}</h3><p>{status==='chatting'?'Tu discutes en privé avec une personne.':status==='ended'?'Ton interlocuteur a quitté la discussion.':'Lance une recherche pour trouver quelqu’un.'}</p><div className="chat-status"><i className={status==='chatting'?'green':''}/>{status==='chatting'?'En conversation':status==='waiting'?'Recherche en cours':status==='ended'?'Interlocuteur parti':'Hors conversation'}</div><div className="sidebar-divider"/><div className="mini-stat"><Users size={16}/><span>{online} en ligne · {waiting} disponible(s)</span></div><div className="mini-stat"><Sparkles size={16}/><span>Thème : {themeLabel(status==='chatting'||status==='ended'?activeTheme:selectedTheme)}</span></div><div className="mini-stat"><ShieldCheck size={16}/><span>Discussion privée (18+)</span></div><div className="sidebar-tip">Ne partage jamais d'informations sensibles avec une personne que tu ne connais pas.</div></aside><section className="chat-main"><div className="chat-room-head"><div className="partner"><span className="partner-avatar"><Users size={18}/></span><div><strong>{status==='chatting'?'Utilisateur anonyme':'Jokkoo Chat'}</strong><small>{status==='chatting'?`Connecté · ${themeLabel(activeTheme)}`:status==='ended'?'Interlocuteur parti':`Thème : ${themeLabel(selectedTheme)}`}</small></div></div><div className="chat-actions"><button className="subtle-btn" onClick={()=>setReport(true)} disabled={status!=='chatting'} title="Signaler"><Flag size={15}/> <span>Signaler</span></button><button className="subtle-btn danger" onClick={()=>setBlockConfirm(true)} disabled={status!=='chatting'} title="Bloquer"><Ban size={15}/> <span>Bloquer</span></button><button className="subtle-btn" onClick={next} disabled={status==='idle'} title="Suivant"><SkipForward size={15}/> <span>Suivant</span></button><button className="subtle-btn danger" onClick={leave} disabled={status==='idle'||status==='ended'} title="Quitter"><LogOut size={15}/></button></div></div><div className="messages-area" ref={messagesRef}>{status==='idle'&&<div className="empty-chat theme-picker-wrap"><div className="empty-icon"><MessageCircle size={30}/></div><h3>Choisis ton thème de discussion</h3><p>Tu seras mis en relation avec une personne qui a choisi le même thème.</p><div className="theme-grid">{CHAT_THEMES.map(t=><button type="button" key={t.id} className={`theme-chip ${selectedTheme===t.id?'active':''}`} onClick={()=>setSelectedTheme(t.id)}><div><strong>{t.label}</strong>{(waitingByTheme[t.id]||0)>0&&<span className="theme-count">{waitingByTheme[t.id]} en attente</span>}</div><small>{t.desc}</small></button>)}</div><button className="primary-btn" onClick={()=>start(selectedTheme)}>Trouver quelqu'un ({themeLabel(selectedTheme)}) <ArrowRight size={17}/></button></div>}{status==='waiting'&&<div className="empty-chat"><div className="loader-orbit"><span/></div><h3>Recherche en cours…</h3><p>Thème sélectionné : <strong>{themeLabel(selectedTheme)}</strong>. Nous cherchons une personne disponible.</p><button className="subtle-btn" onClick={leave}>Annuler la recherche</button></div>}{(status==='chatting'||status==='ended')&&<><div className="system-message">Vous êtes connectés anonymement · Thème : <strong>{themeLabel(activeTheme)}</strong>. Soyez respectueux.</div>{messages.map(m=><div className={`message ${m.sender===session.sessionId?'mine':'theirs'}`} key={m.id}><div>{m.text}</div><time>{new Date(m.sentAt).toLocaleTimeString('fr-FR',{hour:'2-digit',minute:'2-digit'})}</time></div>)}{typing&&status==='chatting'&&<div className="typing">L'interlocuteur écrit…</div>}</>}{notice&&status!=='waiting'&&<div className="notice ended-notice"><span>{notice}</span>{status==='ended'&&<div className="row-actions"><button type="button" className="subtle-btn" onClick={()=>{setStatus('idle');setMessages([]);setNotice('');}}>Changer de thème</button><button type="button" className="primary-btn" onClick={()=>start(selectedTheme)}>Trouver quelqu’un d’autre <ArrowRight size={15}/></button></div>}</div>}</div><div className="chat-bottom"><button className="contact-btn" onClick={openContactExchange} disabled={status!=='chatting'}><Heart size={16}/> {shareRequest?.status==='pending_consent'?'Demande de contacts en cours…':'Échanger nos contacts'}</button><form className="message-form" onSubmit={send}><input value={text} onChange={e=>{setText(e.target.value);notifyTyping();}} placeholder={status==='chatting'?'Écris ton message…':'Lance une conversation pour écrire'} disabled={status!=='chatting'} maxLength={1000}/><button className="send-btn" disabled={status!=='chatting'||!text.trim()}><Send size={18}/></button></form><p className="chat-disclaimer"><Lock size={11}/> Ne partage pas de coordonnées dans le chat gratuit.</p></div></section></div>{report&&<div className="report-overlay"><div className="report-card"><h3>Signaler cette personne</h3><p className="muted">Un signalement sera transmis à l'administration.</p><div className="report-options">{['Comportement inapproprié','Harcèlement','Spam ou arnaque','Autre'].map(v=><button key={v} onClick={()=>sendReport(v)}>{v}</button>)}</div><button className="subtle-btn" onClick={()=>setReport(false)}>Annuler</button></div></div>}{blockConfirm&&<div className="report-overlay"><div className="report-card"><h3>Bloquer cet interlocuteur ?</h3><p className="muted">La conversation va se terminer immédiatement et vous ne serez plus mis en relation pendant ta session.</p><div className="age-actions"><button className="subtle-btn" onClick={()=>setBlockConfirm(false)}>Annuler</button><button className="primary-btn" onClick={blockPartner}>Confirmer le blocage</button></div></div></div>}{contactModal&&<div className="report-overlay" onMouseDown={e=>e.target===e.currentTarget&&setContactModal(false)}><div className="report-card contact-modal"><button className="close-btn" onClick={()=>setContactModal(false)} aria-label="Fermer"><X size={16}/></button><div className="eyebrow">ÉCHANGE SÉCURISÉ</div><h3>Échanger nos contacts</h3>{payError&&<p className="error-text">{payError}</p>}{!shareRequest ? (<>{payConfig ? (<><p className="muted">Tarif actuel : <strong>{payConfig.price} {payConfig.currency}</strong>{creditBalance>0 ? ` · Ton crédit : ${creditBalance} ${payConfig.currency}` : ''}.</p><p className="muted">Le partage n'a lieu qu'après confirmation du paiement côté serveur et consentement des deux personnes. En cas de refus, le montant payé est crédité sur ta session.</p>{!payConfig.paymentsEnabled ? (<div className="notice">Les paiements sont actuellement désactivés par l'administrateur.</div>) : (payConfig.price===0 || creditBalance>=payConfig.price) ? (<button className="primary-btn" disabled={payBusy} onClick={()=>initiateContactShare('')}>{payBusy?'Envoi…':creditBalance>=payConfig.price && payConfig.price>0 ? `Utiliser mon crédit (${payConfig.price} F)` : 'Envoyer la demande (0 F)'}</button>) : (<div className="provider-grid">{payConfig.providers?.wave ? <button className="primary-btn" disabled={payBusy} onClick={()=>initiateContactShare('wave')}>Payer avec Wave ({payConfig.price} F)</button> : <div className="notice">Wave : non configuré (clés API manquantes côté serveur).</div>}{payConfig.providers?.orange_money ? <button className="primary-btn" disabled={payBusy} onClick={()=>initiateContactShare('orange_money')}>Payer avec Orange Money ({payConfig.price} F)</button> : <div className="notice">Orange Money : non configuré (clés API manquantes côté serveur).</div>}</div>)}</>) : <p className="muted">Chargement…</p>}</>) : (<div className="share-status-box"><p className="muted">Statut : <strong>{shareRequest.status}</strong> ({shareRequest.appliedPrice} {shareRequest.currency})</p>{shareRequest.status==='awaiting_payment' && <div className="notice">En attente de confirmation du paiement par webhook sécurisé…</div>}{shareRequest.status==='pending_consent' && (<>{!shareRequest.myConsent ? (<><p className="muted">{shareRequest.isRequester ? 'Paiement validé. Indique la coordonnée que tu veux partager :' : 'Ton interlocuteur souhaite échanger vos contacts. Acceptes-tu ?'}</p><input className="contact-input" value={contactInput} onChange={e=>setContactInput(e.target.value)} placeholder="Ex : +221 77 000 00 00 ou @pseudo" maxLength={160}/><div className="age-actions"><button type="button" className="subtle-btn danger" onClick={()=>respondContactShare(false)}>Refuser</button><button type="button" className="primary-btn" disabled={contactInput.trim().length<3} onClick={()=>respondContactShare(true)}>Accepter et partager</button></div></>) : (<div className="notice">Tu as accepté. En attente du consentement de ton interlocuteur…</div>)}</>)}{shareRequest.status==='accepted' && (<div className="shared-result"><p>Consentement mutuel confirmé !</p><strong>Contact de ton interlocuteur : {shareRequest.partnerContact}</strong></div>)}{shareRequest.status==='declined' && <div className="notice">Demande refusée. Si un paiement a été confirmé, il a été crédité sur la session du demandeur.</div>}{shareRequest.status==='cancelled' && <div className="notice">Paiement annulé ou échoué.</div>}</div>)}</div></div>}</div>;
+}
+
+function CallRoom({ session, onClose, online }) {
+  const [status, setStatus] = useState('idle'); // idle | waiting | active | paused_payment | ended
+  const [roomId, setRoomId] = useState(null);
+  const [callId, setCallId] = useState(null);
+  const [extended, setExtended] = useState(false);
+  const [secondsLeft, setSecondsLeft] = useState(120);
+  const [muted, setMuted] = useState(false);
+  const [notice, setNotice] = useState('');
+  const [error, setError] = useState('');
+  const [payConfig, setPayConfig] = useState(null);
+  const [creditBalance, setCreditBalance] = useState(0);
+  const [payBusy, setPayBusy] = useState(false);
+
+  const pcRef = useRef(null);
+  const localStreamRef = useRef(null);
+  const remoteAudioRef = useRef(null);
+  const roomChannelRef = useRef(null);
+  const freeUntilRef = useRef(null);
+  const isInitiatorRef = useRef(false);
+
+  async function authFetch(path, options = {}) {
+    const r = await fetch(`${API}${path}`, {
+      ...options,
+      headers: {
+        ...(options.body ? { 'Content-Type': 'application/json' } : {}),
+        Authorization: `Bearer ${session.token}`,
+        ...(options.headers || {})
       }
-      setCallState('active');
-    }catch(e){
-      cleanupWebRTC();
-      setCallError(e.message || 'Impossible d’accéder au micro.');
-      await endCall();
+    });
+    const d = await r.json().catch(() => ({}));
+    if (!r.ok) throw new Error(d.error || 'Erreur serveur.');
+    return d;
+  }
+
+  function cleanupAudio() {
+    if (pcRef.current) {
+      try { pcRef.current.close(); } catch {}
+      pcRef.current = null;
+    }
+    if (localStreamRef.current) {
+      localStreamRef.current.getTracks().forEach(t => t.stop());
+      localStreamRef.current = null;
+    }
+    if (remoteAudioRef.current) remoteAudioRef.current.srcObject = null;
+    freeUntilRef.current = null;
+    setMuted(false);
+  }
+
+  async function startWebRTC(initiator) {
+    cleanupAudio();
+    isInitiatorRef.current = initiator;
+    const stream = await navigator.mediaDevices.getUserMedia({ audio: true });
+    localStreamRef.current = stream;
+    const pc = new RTCPeerConnection({ iceServers: [{ urls: 'stun:stun.l.google.com:19302' }] });
+    pcRef.current = pc;
+    stream.getTracks().forEach(track => pc.addTrack(track, stream));
+    pc.ontrack = event => {
+      if (remoteAudioRef.current) remoteAudioRef.current.srcObject = event.streams[0];
+    };
+    pc.onicecandidate = event => {
+      if (event.candidate && roomChannelRef.current) {
+        roomChannelRef.current.send({
+          type: 'broadcast',
+          event: 'webrtc:ice',
+          payload: { sender: session.sessionId, candidate: event.candidate }
+        });
+      }
+    };
+    if (initiator && roomChannelRef.current) {
+      const offer = await pc.createOffer();
+      await pc.setLocalDescription(offer);
+      roomChannelRef.current.send({
+        type: 'broadcast',
+        event: 'webrtc:offer',
+        payload: { sender: session.sessionId, sdp: offer }
+      });
     }
   }
-  async function endCall(){
-    cleanupWebRTC();
-    setCallState('idle');
-    setCallPayModal(false);
-    try{ await authFetch('/api/call/end', { method: 'POST', body: JSON.stringify({ callId }) }); }catch{}
-    setCallId(null);
-  }
-  function toggleMute(){
-    const next = !callMuted;
-    setCallMuted(next);
-    if (localStreamRef.current && callState === 'active') {
-      localStreamRef.current.getAudioTracks().forEach(t => { t.enabled = !next; });
-    }
-  }
-  async function openCallPayModal(){
-    setCallError('');
-    setCallPayModal(true);
-    try{
+
+  async function loadPayInfo() {
+    try {
       const [cfgRes, credRes] = await Promise.all([
         fetch(`${API}/api/payments/config`),
         fetch(`${API}/api/session/credit`, { headers: { Authorization: `Bearer ${session.token}` } })
       ]);
       if (cfgRes.ok) setPayConfig(await cfgRes.json());
       if (credRes.ok) { const c = await credRes.json(); setCreditBalance(c.balance || 0); }
-    }catch{ setCallError('Impossible de charger les tarifs.'); }
+    } catch {}
   }
-  async function extendCall(provider=''){
+
+  useEffect(() => {
+    if (!supabase || !session?.sessionId) return;
+    const userCh = supabase.channel(`jokkoo:user:${session.sessionId}`);
+    userCh
+      .on('broadcast', { event: 'call:matched' }, ({ payload }) => {
+        setRoomId(payload.roomId);
+        setCallId(payload.callId);
+        setExtended(Boolean(payload.extended));
+        freeUntilRef.current = new Date(payload.freeUntil).getTime();
+        setSecondsLeft(Math.max(0, Math.ceil((freeUntilRef.current - Date.now()) / 1000)));
+        isInitiatorRef.current = Boolean(payload.isInitiator);
+        setNotice('Interlocuteur trouvé ! Appel connecté.');
+        setStatus('active');
+      })
+      .on('broadcast', { event: 'call:extended' }, () => {
+        setExtended(true);
+        setStatus('active');
+        if (localStreamRef.current) localStreamRef.current.getAudioTracks().forEach(t => { t.enabled = !muted; });
+        if (remoteAudioRef.current) remoteAudioRef.current.muted = false;
+        setNotice('Paiement confirmé ! L’appel continue sans limite de temps.');
+      })
+      .on('broadcast', { event: 'call:ended' }, ({ payload }) => {
+        cleanupAudio();
+        setRoomId(null);
+        setCallId(null);
+        setStatus('ended');
+        setNotice(payload?.self ? 'Tu as quitté l’appel.' : 'L’appel est terminé (ton interlocuteur a raccroché ou refusé la prolongation).');
+      })
+      .subscribe();
+    return () => { supabase.removeChannel(userCh); };
+  }, [session?.sessionId, muted]);
+
+  useEffect(() => {
+    if (!supabase || !roomId || (status !== 'active' && status !== 'paused_payment')) return;
+    const roomCh = supabase.channel(`jokkoo:room:${roomId}`);
+    roomChannelRef.current = roomCh;
+    roomCh
+      .on('broadcast', { event: 'webrtc:offer' }, async ({ payload }) => {
+        if (payload?.sender === session.sessionId) return;
+        try {
+          if (!pcRef.current) await startWebRTC(false);
+          await pcRef.current.setRemoteDescription(new RTCSessionDescription(payload.sdp));
+          const answer = await pcRef.current.createAnswer();
+          await pcRef.current.setLocalDescription(answer);
+          roomCh.send({ type: 'broadcast', event: 'webrtc:answer', payload: { sender: session.sessionId, sdp: answer } });
+        } catch (e) { setError('Impossible de démarrer l’audio : vérifie ton micro.'); }
+      })
+      .on('broadcast', { event: 'webrtc:answer' }, async ({ payload }) => {
+        if (payload?.sender === session.sessionId || !pcRef.current) return;
+        try { await pcRef.current.setRemoteDescription(new RTCSessionDescription(payload.sdp)); } catch {}
+      })
+      .on('broadcast', { event: 'webrtc:ice' }, async ({ payload }) => {
+        if (payload?.sender === session.sessionId || !pcRef.current || !payload.candidate) return;
+        try { await pcRef.current.addIceCandidate(new RTCIceCandidate(payload.candidate)); } catch {}
+      })
+      .subscribe(async subStatus => {
+        if (subStatus === 'SUBSCRIBED' && isInitiatorRef.current && !pcRef.current) {
+          try { await startWebRTC(true); } catch { setError('Autorise l’accès au micro pour parler.'); }
+        }
+      });
+    return () => {
+      roomChannelRef.current = null;
+      supabase.removeChannel(roomCh);
+    };
+  }, [roomId, status, session.sessionId]);
+
+  // Polling de secours pendant l'attente ou l'appel
+  useEffect(() => {
+    if (status !== 'waiting' && status !== 'active' && status !== 'paused_payment') return;
+    const t = setInterval(async () => {
+      try {
+        const d = await authFetch('/api/call/status');
+        if ((d.status === 'active' || d.status === 'paused_payment') && status === 'waiting') {
+          setRoomId(d.roomId);
+          setCallId(d.callId);
+          setExtended(Boolean(d.extended));
+          freeUntilRef.current = new Date(d.freeUntil).getTime();
+          setSecondsLeft(Math.max(0, Math.ceil((freeUntilRef.current - Date.now()) / 1000)));
+          isInitiatorRef.current = Boolean(d.isInitiator);
+          setNotice('Interlocuteur trouvé ! Appel connecté.');
+          setStatus(d.status);
+        } else if (d.status === 'idle' && (status === 'active' || status === 'paused_payment')) {
+          cleanupAudio();
+          setRoomId(null);
+          setCallId(null);
+          setStatus('ended');
+          setNotice('L’appel est terminé (ton interlocuteur a quitté ou refusé la prolongation).');
+        }
+      } catch {}
+    }, 2500);
+    return () => clearInterval(t);
+  }, [status]);
+
+  // Chronomètre strict 2 minutes
+  useEffect(() => {
+    if (status !== 'active' || extended) return;
+    const t = setInterval(() => {
+      if (!freeUntilRef.current) return;
+      const left = Math.max(0, Math.ceil((freeUntilRef.current - Date.now()) / 1000));
+      setSecondsLeft(left);
+      if (left <= 0) {
+        if (localStreamRef.current) localStreamRef.current.getAudioTracks().forEach(tr => { tr.enabled = false; });
+        if (remoteAudioRef.current) remoteAudioRef.current.muted = true;
+        setStatus('paused_payment');
+        loadPayInfo();
+      }
+    }, 500);
+    return () => clearInterval(t);
+  }, [status, extended]);
+
+  useEffect(() => () => {
+    cleanupAudio();
+    fetch(`${API}/api/call/end`, { method: 'POST', headers: { Authorization: `Bearer ${session.token}` }, keepalive: true }).catch(() => {});
+  }, [session.token]);
+
+  async function joinCallQueue() {
+    setError(''); setNotice(''); setExtended(false);
+    try {
+      // Vérifier l'accès micro dès l'entrée dans le salon
+      const testStream = await navigator.mediaDevices.getUserMedia({ audio: true });
+      testStream.getTracks().forEach(t => t.stop());
+    } catch {
+      setError('Tu dois autoriser le microphone pour entrer dans le salon d’appel.');
+      return;
+    }
+    setStatus('waiting');
+    try {
+      const d = await authFetch('/api/call/match', { method: 'POST' });
+      if (d.status === 'active') {
+        setRoomId(d.roomId);
+        setCallId(d.callId);
+        setExtended(false);
+        freeUntilRef.current = new Date(d.freeUntil).getTime();
+        setSecondsLeft(Math.max(0, Math.ceil((freeUntilRef.current - Date.now()) / 1000)));
+        isInitiatorRef.current = true;
+        setNotice('Interlocuteur trouvé ! Appel connecté.');
+        setStatus('active');
+      } else {
+        setNotice('En attente d’un autre utilisateur dans le salon d’appel…');
+      }
+    } catch (e) { setStatus('idle'); setError(e.message); }
+  }
+
+  async function hangup() {
+    cleanupAudio();
+    setRoomId(null);
+    setStatus('ended');
+    setNotice('Tu as terminé l’appel.');
+    try { await authFetch('/api/call/end', { method: 'POST', body: JSON.stringify({ callId }) }); } catch {}
+    setCallId(null);
+  }
+
+  function toggleMute() {
+    const next = !muted;
+    setMuted(next);
+    if (localStreamRef.current && status === 'active') {
+      localStreamRef.current.getAudioTracks().forEach(t => { t.enabled = !next; });
+    }
+  }
+
+  async function extendCall(provider = '') {
     if (!callId) return;
-    setPayBusy(true); setCallError('');
-    try{
+    setPayBusy(true); setError('');
+    try {
       const d = await authFetch('/api/call/extend', { method: 'POST', body: JSON.stringify({ callId, provider }) });
       if (d.extended) {
-        setCallExtended(true);
-        setCallPayModal(false);
-        setCallState('active');
-        if (localStreamRef.current) localStreamRef.current.getAudioTracks().forEach(t => { t.enabled = !callMuted; });
+        setExtended(true);
+        setStatus('active');
+        if (localStreamRef.current) localStreamRef.current.getAudioTracks().forEach(t => { t.enabled = !muted; });
         if (remoteAudioRef.current) remoteAudioRef.current.muted = false;
+        setNotice('Appel prolongé ! Vous pouvez continuer.');
       }
       if (d.checkoutUrl) window.open(d.checkoutUrl, '_blank', 'noopener,noreferrer');
-    }catch(e){ setCallError(e.message); }finally{ setPayBusy(false); }
+    } catch (e) { setError(e.message); } finally { setPayBusy(false); }
   }
-  const formatTimer = s => `${String(Math.floor(s / 60)).padStart(2, '0')}:${String(s % 60).padStart(2, '0')}`;
-  return <div className="chat-screen"><div className="chat-top"><div><div className="eyebrow">ESPACE DE DISCUSSION</div><h2>Chat anonyme</h2></div><button className="icon-btn" onClick={()=>{leave();onClose();}}><X/></button></div><div className="chat-layout"><aside className="chat-sidebar"><div className="avatar-orb"><Sparkles/></div><h3>{status==='chatting'?'Anonyme':status==='ended'?'Conversation terminée':'Prêt à rencontrer ?'}</h3><p>{status==='chatting'?'Tu discutes en privé avec une personne.':status==='ended'?'Ton interlocuteur a quitté la discussion.':'Lance une recherche pour trouver quelqu’un.'}</p><div className="chat-status"><i className={status==='chatting'?'green':''}/>{status==='chatting'?'En conversation':status==='waiting'?'Recherche en cours':status==='ended'?'Interlocuteur parti':'Hors conversation'}</div><div className="sidebar-divider"/><div className="mini-stat"><Users size={16}/><span>{online} en ligne · {waiting} disponible(s)</span></div><div className="mini-stat"><Sparkles size={16}/><span>Thème : {themeLabel(status==='chatting'||status==='ended'?activeTheme:selectedTheme)}</span></div><div className="mini-stat"><ShieldCheck size={16}/><span>Discussion privée (18+)</span></div><div className="sidebar-tip">Ne partage jamais d'informations sensibles avec une personne que tu ne connais pas.</div></aside><section className="chat-main"><div className="chat-room-head"><div className="partner"><span className="partner-avatar"><Users size={18}/></span><div><strong>{status==='chatting'?'Utilisateur anonyme':'Jokkoo Chat'}</strong><small>{status==='chatting'?`Connecté · ${themeLabel(activeTheme)}`:status==='ended'?'Interlocuteur parti':`Thème : ${themeLabel(selectedTheme)}`}</small></div></div><div className="chat-actions"><button className="subtle-btn" onClick={startCall} disabled={status!=='chatting'||callState!=='idle'} title="Appel vocal (2 min gratuites)"><Phone size={15}/> <span>Appel 2 min</span></button><button className="subtle-btn" onClick={()=>setReport(true)} disabled={status!=='chatting'} title="Signaler"><Flag size={15}/> <span>Signaler</span></button><button className="subtle-btn danger" onClick={()=>setBlockConfirm(true)} disabled={status!=='chatting'} title="Bloquer"><Ban size={15}/> <span>Bloquer</span></button><button className="subtle-btn" onClick={()=>{endCall();next();}} disabled={status==='idle'} title="Suivant"><SkipForward size={15}/> <span>Suivant</span></button><button className="subtle-btn danger" onClick={()=>{endCall();leave();}} disabled={status==='idle'||status==='ended'} title="Quitter"><LogOut size={15}/></button></div></div><audio ref={remoteAudioRef} autoPlay playsInline />{callState!=='idle'&&<div className="call-bar">{callState==='calling'&&<><span>Appel en cours de sonnerie…</span><button type="button" className="subtle-btn danger" onClick={endCall}><PhoneOff size={14}/> Annuler</button></>}{callState==='incoming'&&<><span>Appel vocal entrant (2 min gratuites)</span><div className="row-actions"><button type="button" className="subtle-btn danger" onClick={endCall}>Refuser</button><button type="button" className="primary-btn" onClick={acceptCall}><Phone size={14}/> Accepter</button></div></>}{callState==='active'&&<><span><i className="live-pulse"/> Appel en direct · <strong>{callExtended ? 'Illimité (Prolongé)' : formatTimer(callSecondsLeft)}</strong></span><div className="row-actions"><button type="button" className="subtle-btn" onClick={toggleMute}>{callMuted ? <MicOff size={14}/> : <Mic size={14}/>} {callMuted ? 'Muet' : 'Micro'}</button>{!callExtended&&<button type="button" className="subtle-btn" onClick={openCallPayModal}>Prolonger</button>}<button type="button" className="subtle-btn danger" onClick={endCall}><PhoneOff size={14}/> Raccrocher</button></div></>}{callState==='paused_payment'&&<><span>2 min écoulées — Paiement requis pour continuer</span><div className="row-actions"><button type="button" className="primary-btn" onClick={openCallPayModal}>Continuer l’appel</button><button type="button" className="subtle-btn danger" onClick={endCall}><PhoneOff size={14}/> Raccrocher</button></div></>}</div>}<div className="messages-area" ref={messagesRef}>{status==='idle'&&<div className="empty-chat theme-picker-wrap"><div className="empty-icon"><MessageCircle size={30}/></div><h3>Choisis ton thème de discussion</h3><p>Tu seras mis en relation avec une personne qui a choisi le même thème.</p><div className="theme-grid">{CHAT_THEMES.map(t=><button type="button" key={t.id} className={`theme-chip ${selectedTheme===t.id?'active':''}`} onClick={()=>setSelectedTheme(t.id)}><div><strong>{t.label}</strong>{(waitingByTheme[t.id]||0)>0&&<span className="theme-count">{waitingByTheme[t.id]} en attente</span>}</div><small>{t.desc}</small></button>)}</div><button className="primary-btn" onClick={()=>start(selectedTheme)}>Trouver quelqu'un ({themeLabel(selectedTheme)}) <ArrowRight size={17}/></button></div>}{status==='waiting'&&<div className="empty-chat"><div className="loader-orbit"><span/></div><h3>Recherche en cours…</h3><p>Thème sélectionné : <strong>{themeLabel(selectedTheme)}</strong>. Nous cherchons une personne disponible.</p><button className="subtle-btn" onClick={leave}>Annuler la recherche</button></div>}{(status==='chatting'||status==='ended')&&<><div className="system-message">Vous êtes connectés anonymement · Thème : <strong>{themeLabel(activeTheme)}</strong>. Soyez respectueux.</div>{messages.map(m=><div className={`message ${m.sender===session.sessionId?'mine':'theirs'}`} key={m.id}><div>{m.text}</div><time>{new Date(m.sentAt).toLocaleTimeString('fr-FR',{hour:'2-digit',minute:'2-digit'})}</time></div>)}{typing&&status==='chatting'&&<div className="typing">L'interlocuteur écrit…</div>}</>}{notice&&status!=='waiting'&&<div className="notice ended-notice"><span>{notice}</span>{status==='ended'&&<div className="row-actions"><button type="button" className="subtle-btn" onClick={()=>{setStatus('idle');setMessages([]);setNotice('');}}>Changer de thème</button><button type="button" className="primary-btn" onClick={()=>start(selectedTheme)}>Trouver quelqu’un d’autre <ArrowRight size={15}/></button></div>}</div>}</div><div className="chat-bottom"><button className="contact-btn" onClick={openContactExchange} disabled={status!=='chatting'}><Heart size={16}/> {shareRequest?.status==='pending_consent'?'Demande de contacts en cours…':'Échanger nos contacts'}</button><form className="message-form" onSubmit={send}><input value={text} onChange={e=>{setText(e.target.value);notifyTyping();}} placeholder={status==='chatting'?'Écris ton message…':'Lance une conversation pour écrire'} disabled={status!=='chatting'} maxLength={1000}/><button className="send-btn" disabled={status!=='chatting'||!text.trim()}><Send size={18}/></button></form><p className="chat-disclaimer"><Lock size={11}/> Ne partage pas de coordonnées dans le chat gratuit.</p></div></section></div>{report&&<div className="report-overlay"><div className="report-card"><h3>Signaler cette personne</h3><p className="muted">Un signalement sera transmis à l'administration.</p><div className="report-options">{['Comportement inapproprié','Harcèlement','Spam ou arnaque','Autre'].map(v=><button key={v} onClick={()=>sendReport(v)}>{v}</button>)}</div><button className="subtle-btn" onClick={()=>setReport(false)}>Annuler</button></div></div>}{blockConfirm&&<div className="report-overlay"><div className="report-card"><h3>Bloquer cet interlocuteur ?</h3><p className="muted">La conversation va se terminer immédiatement et vous ne serez plus mis en relation pendant ta session.</p><div className="age-actions"><button className="subtle-btn" onClick={()=>setBlockConfirm(false)}>Annuler</button><button className="primary-btn" onClick={blockPartner}>Confirmer le blocage</button></div></div></div>}{contactModal&&<div className="report-overlay" onMouseDown={e=>e.target===e.currentTarget&&setContactModal(false)}><div className="report-card contact-modal"><button className="close-btn" onClick={()=>setContactModal(false)} aria-label="Fermer"><X size={16}/></button><div className="eyebrow">ÉCHANGE SÉCURISÉ</div><h3>Échanger nos contacts</h3>{payError&&<p className="error-text">{payError}</p>}{!shareRequest ? (<>{payConfig ? (<><p className="muted">Tarif actuel : <strong>{payConfig.price} {payConfig.currency}</strong>{creditBalance>0 ? ` · Ton crédit : ${creditBalance} ${payConfig.currency}` : ''}.</p><p className="muted">Le partage n'a lieu qu'après confirmation du paiement côté serveur et consentement des deux personnes. En cas de refus, le montant payé est crédité sur ta session.</p>{!payConfig.paymentsEnabled ? (<div className="notice">Les paiements sont actuellement désactivés par l'administrateur.</div>) : (payConfig.price===0 || creditBalance>=payConfig.price) ? (<button className="primary-btn" disabled={payBusy} onClick={()=>initiateContactShare('')}>{payBusy?'Envoi…':creditBalance>=payConfig.price && payConfig.price>0 ? `Utiliser mon crédit (${payConfig.price} F)` : 'Envoyer la demande (0 F)'}</button>) : (<div className="provider-grid">{payConfig.providers?.wave ? <button className="primary-btn" disabled={payBusy} onClick={()=>initiateContactShare('wave')}>Payer avec Wave ({payConfig.price} F)</button> : <div className="notice">Wave : non configuré (clés API manquantes côté serveur).</div>}{payConfig.providers?.orange_money ? <button className="primary-btn" disabled={payBusy} onClick={()=>initiateContactShare('orange_money')}>Payer avec Orange Money ({payConfig.price} F)</button> : <div className="notice">Orange Money : non configuré (clés API manquantes côté serveur).</div>}</div>)}</>) : <p className="muted">Chargement…</p>}</>) : (<div className="share-status-box"><p className="muted">Statut : <strong>{shareRequest.status}</strong> ({shareRequest.appliedPrice} {shareRequest.currency})</p>{shareRequest.status==='awaiting_payment' && <div className="notice">En attente de confirmation du paiement par webhook sécurisé…</div>}{shareRequest.status==='pending_consent' && (<>{!shareRequest.myConsent ? (<><p className="muted">{shareRequest.isRequester ? 'Paiement validé. Indique la coordonnée que tu veux partager :' : 'Ton interlocuteur souhaite échanger vos contacts. Acceptes-tu ?'}</p><input className="contact-input" value={contactInput} onChange={e=>setContactInput(e.target.value)} placeholder="Ex : +221 77 000 00 00 ou @pseudo" maxLength={160}/><div className="age-actions"><button type="button" className="subtle-btn danger" onClick={()=>respondContactShare(false)}>Refuser</button><button type="button" className="primary-btn" disabled={contactInput.trim().length<3} onClick={()=>respondContactShare(true)}>Accepter et partager</button></div></>) : (<div className="notice">Tu as accepté. En attente du consentement de ton interlocuteur…</div>)}</>)}{shareRequest.status==='accepted' && (<div className="shared-result"><p>Consentement mutuel confirmé !</p><strong>Contact de ton interlocuteur : {shareRequest.partnerContact}</strong></div>)}{shareRequest.status==='declined' && <div className="notice">Demande refusée. Si un paiement a été confirmé, il a été crédité sur la session du demandeur.</div>}{shareRequest.status==='cancelled' && <div className="notice">Paiement annulé ou échoué.</div>}</div>)}</div></div>}{callPayModal&&<div className="report-overlay" onMouseDown={e=>e.target===e.currentTarget&&setCallPayModal(false)}><div className="report-card contact-modal"><button className="close-btn" onClick={()=>setCallPayModal(false)} aria-label="Fermer"><X size={16}/></button><div className="eyebrow">SALON AUDIO EN DIRECT</div><h3>Continuer l’appel au-delà de 2 min</h3>{callError&&<p className="error-text">{callError}</p>}{payConfig ? (<><p className="muted">Tarif de prolongation : <strong>{payConfig.callPrice ?? payConfig.price} {payConfig.currency}</strong>{creditBalance>0 ? ` · Ton crédit : ${creditBalance} ${payConfig.currency}` : ''}.</p><p className="muted">Une fois le paiement confirmé par webhook sécurisé, l’appel reprend immédiatement sans limite de temps.</p>{!payConfig.paymentsEnabled ? (<div className="notice">Les paiements sont actuellement désactivés par l’administrateur.</div>) : ((payConfig.callPrice ?? payConfig.price)===0 || creditBalance>=(payConfig.callPrice ?? payConfig.price)) ? (<button className="primary-btn" disabled={payBusy} onClick={()=>extendCall('')}>{payBusy?'Déblocage…':creditBalance>=(payConfig.callPrice ?? payConfig.price) && (payConfig.callPrice ?? payConfig.price)>0 ? `Utiliser mon crédit (${payConfig.callPrice ?? payConfig.price} F)` : 'Continuer gratuitement (0 F)'}</button>) : (<div className="provider-grid">{payConfig.providers?.wave ? <button className="primary-btn" disabled={payBusy} onClick={()=>extendCall('wave')}>Payer avec Wave ({payConfig.callPrice ?? payConfig.price} F)</button> : <div className="notice">Wave : non configuré (clés API manquantes côté serveur).</div>}{payConfig.providers?.orange_money ? <button className="primary-btn" disabled={payBusy} onClick={()=>extendCall('orange_money')}>Payer avec Orange Money ({payConfig.callPrice ?? payConfig.price} F)</button> : <div className="notice">Orange Money : non configuré (clés API manquantes côté serveur).</div>}</div>)}</>) : <p className="muted">Chargement…</p>}</div></div>}</div>;
+
+  const fmt = s => `${String(Math.floor(s / 60)).padStart(2, '0')}:${String(s % 60).padStart(2, '0')}`;
+
+  return (
+    <div className="chat-screen">
+      <div className="chat-top">
+        <div><div className="eyebrow">SALON AUDIO EN DIRECT</div><h2>Appel anonyme (2 min)</h2></div>
+        <button className="icon-btn" onClick={() => { hangup(); onClose(); }} aria-label="Fermer"><X/></button>
+      </div>
+      <div className="call-room-card">
+        <audio ref={remoteAudioRef} autoPlay playsInline />
+        {error && <p className="error-text">{error}</p>}
+        {status === 'idle' && (
+          <div className="empty-chat">
+            <div className="empty-icon"><Phone size={30}/></div>
+            <h3>Salon d’appel en direct</h3>
+            <p>Rejoins la file d’attente vocale. Dès qu’une autre personne entre dans le salon, l’appel démarre automatiquement pour <strong>2 minutes gratuites</strong>.</p>
+            <p className="muted">{online} personne(s) en ligne sur Jokkoo</p>
+            <button className="primary-btn big" onClick={joinCallQueue}>Rejoindre le salon d’appel <ArrowRight size={17}/></button>
+          </div>
+        )}
+        {status === 'waiting' && (
+          <div className="empty-chat">
+            <div className="loader-orbit"><span/></div>
+            <h3>En attente d’un interlocuteur…</h3>
+            <p>Tu es dans le salon d’appel. Dès qu’un autre utilisateur clique pour rejoindre, vous serez connectés automatiquement.</p>
+            <button className="subtle-btn danger" onClick={hangup}>Annuler l’attente</button>
+          </div>
+        )}
+        {status === 'active' && (
+          <div className="empty-chat">
+            <div className="avatar-orb call-orb"><Phone size={28}/></div>
+            <h3>Appel en direct</h3>
+            <div className="call-timer">{extended ? 'Illimité (Prolongé)' : fmt(secondsLeft)}</div>
+            <p className="muted">{notice || 'Vous êtes en communication audio anonyme.'}</p>
+            <div className="row-actions" style={{ justifyContent: 'center', marginTop: 18 }}>
+              <button type="button" className="subtle-btn" onClick={toggleMute}>{muted ? <MicOff size={15}/> : <Mic size={15}/>} {muted ? 'Micro coupé' : 'Couper micro'}</button>
+              <button type="button" className="subtle-btn danger" onClick={hangup}><PhoneOff size={15}/> Raccrocher</button>
+            </div>
+          </div>
+        )}
+        {status === 'paused_payment' && (
+          <div className="empty-chat">
+            <div className="empty-icon"><Lock size={28}/></div>
+            <h3>Temps gratuit écoulé (02:00)</h3>
+            <p>Pour continuer cette discussion vocale avec la même personne, règle les frais de prolongation. Sinon, tu peux refuser pour terminer l’appel.</p>
+            {payConfig ? (
+              <>
+                <p className="muted">Tarif : <strong>{payConfig.callPrice ?? payConfig.price} {payConfig.currency}</strong>{creditBalance > 0 ? ` · Ton crédit : ${creditBalance} ${payConfig.currency}` : ''}</p>
+                {!payConfig.paymentsEnabled ? (
+                  <div className="notice">Les paiements sont actuellement désactivés par l’administrateur.</div>
+                ) : ((payConfig.callPrice ?? payConfig.price) === 0 || creditBalance >= (payConfig.callPrice ?? payConfig.price)) ? (
+                  <button className="primary-btn" disabled={payBusy} onClick={() => extendCall('')}>
+                    {payBusy ? 'Déblocage…' : creditBalance >= (payConfig.callPrice ?? payConfig.price) && (payConfig.callPrice ?? payConfig.price) > 0 ? `Prolonger avec mon crédit (${payConfig.callPrice ?? payConfig.price} F)` : 'Prolonger gratuitement (0 F)'}
+                  </button>
+                ) : (
+                  <div className="provider-grid">
+                    {payConfig.providers?.wave ? <button className="primary-btn" disabled={payBusy} onClick={() => extendCall('wave')}>Prolonger avec Wave ({payConfig.callPrice ?? payConfig.price} F)</button> : <div className="notice">Wave : non configuré</div>}
+                    {payConfig.providers?.orange_money ? <button className="primary-btn" disabled={payBusy} onClick={() => extendCall('orange_money')}>Prolonger avec Orange Money ({payConfig.callPrice ?? payConfig.price} F)</button> : <div className="notice">Orange Money : non configuré</div>}
+                  </div>
+                )}
+              </>
+            ) : <p className="muted">Chargement des tarifs…</p>}
+            <button type="button" className="subtle-btn danger" style={{ marginTop: 14 }} onClick={hangup}>
+              <PhoneOff size={15}/> Refuser et terminer l’appel
+            </button>
+          </div>
+        )}
+        {status === 'ended' && (
+          <div className="empty-chat">
+            <div className="empty-icon"><PhoneOff size={28}/></div>
+            <h3>Appel terminé</h3>
+            <p>{notice || 'La discussion vocale est terminée.'}</p>
+            <button className="primary-btn" onClick={joinCallQueue}>Relancer une recherche d’appel <ArrowRight size={17}/></button>
+          </div>
+        )}
+      </div>
+    </div>
+  );
 }
 
 export default function App(){
   const [online,setOnline]=useState(0);
   const [waiting,setWaiting]=useState(0);
   const [waitingByTheme,setWaitingByTheme]=useState({});
-  const [chatOpen,setChatOpen]=useState(false);
+  const [viewMode,setViewMode]=useState(null); // null | 'chat' | 'call'
+  const [pendingMode,setPendingMode]=useState('chat');
   const [session,setSession]=useState(null);
   const [admin,setAdmin]=useState(false);
   const [legalTab,setLegalTab]=useState(null);
@@ -877,15 +1016,16 @@ export default function App(){
   const [ageBusy,setAgeBusy]=useState(false);
   const [theme,setTheme]=useState(()=>localStorage.getItem('jokkoo_theme')||'dark');
   const [error,setError]=useState('');
-  async function connectChat(ageConfirmed=false){
+  async function connectSession(ageConfirmed=false, targetMode=pendingMode){
     setAgeBusy(true);
     try{
       const s=await getSession(ageConfirmed);
-      setSession(s);setChatOpen(true);setAgeGate(false);setError('');
+      setSession(s);setViewMode(targetMode);setAgeGate(false);setError('');
     }catch(e){setError(e.message);}finally{setAgeBusy(false);}
   }
-  function launch(){
-    if(sessionStorage.getItem('jokkoo_token')&&sessionStorage.getItem('jokkoo_session_id')) connectChat(true);
+  function launch(mode='chat'){
+    setPendingMode(mode);
+    if(sessionStorage.getItem('jokkoo_token')&&sessionStorage.getItem('jokkoo_session_id')) connectSession(true, mode);
     else{setError('');setAgeGate(true);}
   }
   useEffect(()=>{document.documentElement.dataset.theme=theme;localStorage.setItem('jokkoo_theme',theme);},[theme]);
@@ -910,5 +1050,5 @@ export default function App(){
       });
     return () => { supabase.removeChannel(lobby); };
   },[session?.sessionId]);
-  return <div className="app-shell"><div className="ambient ambient-one"/><div className="ambient ambient-two"/><Header online={online} waiting={waiting} onAdmin={()=>setAdmin(true)} onLegal={setLegalTab} theme={theme} onToggleTheme={()=>setTheme(t=>t==='dark'?'light':'dark')}/>{!chatOpen?<><main><section className="hero"><div className="hero-copy"><div className="eyebrow">LE HASARD FAIT BIEN LES CHOSES · 18+</div><h1>Une rencontre.<br/><span>Mille possibilités.</span></h1><p className="hero-text">Fais connaissance avec de nouvelles personnes, simplement. Une conversation anonyme à la fois, sans inscription et sans pression.</p><div className="hero-actions"><button className="primary-btn big" onClick={launch}>Commencer à discuter <ArrowRight size={18}/></button><div className="hero-proof"><span className="proof-icon"><ShieldCheck size={16}/></span><span>100% anonyme · 18+<br/><small>Pas de compte à créer</small></span></div></div>{error&&<p className="error-text">{error}</p>}<div className="hero-live"><span className="live-pulse"/><strong>{online}</strong> en ligne · <strong>{waiting}</strong> disponible(s) pour discuter</div></div><div className="hero-visual"><div className="orbit orbit-a"/><div className="orbit orbit-b"/><div className="orbit-core"><div className="core-glow"/><MessageCircle size={55}/><span>J</span></div><div className="float-card card-a"><span className="float-avatar purple"><Users size={17}/></span><div><strong>Nouvelle rencontre</strong><small>Une connexion inattendue</small></div><span className="float-dot"/></div><div className="float-card card-b"><span className="float-avatar blue"><MessageCircle size={17}/></span><div><strong>Conversation privée</strong><small>Juste vous deux</small></div><span className="float-dot"/></div><div className="spark spark-one">✦</div><div className="spark spark-two">✧</div></div></section><section className="trust-strip"><div><Users/><strong>{online} en ligne · {waiting} dispo</strong><span>statistiques en direct</span></div><div><Zap/><strong>Instantané</strong><span>échanges en temps réel</span></div><div><ShieldCheck/><strong>Adultes (18+)</strong><span>aucun compte nécessaire</span></div></section><section className="features" id="how"><div className="section-heading"><div className="eyebrow">L'EXPÉRIENCE JOKKOO</div><h2>Simple comme <span>bonjour.</span></h2><p>Pas de profil à remplir, pas de long formulaire. Juste une envie de parler.</p></div><div className="feature-grid"><article className="feature-card"><div className="feature-icon purple-bg"><Users/></div><h3>Rencontre aléatoire</h3><p>Le système te connecte automatiquement à une personne disponible.</p></article><article className="feature-card"><div className="feature-icon blue-bg"><MessageCircle/></div><h3>Discussion instantanée</h3><p>Échange des messages en direct dans un espace privé à deux.</p></article><article className="feature-card"><div className="feature-icon pink-bg"><Heart/></div><h3>À toi de décider</h3><p>Si le courant passe, demande à échanger vos contacts avec un accord mutuel.</p></article></div></section><section className="safety" id="safety"><div className="safety-icon"><ShieldCheck size={28}/></div><div><h3>Ta tranquillité compte.</h3><p>Les conversations sont privées et réservées aux adultes (18+). Tu peux quitter à tout moment, passer à une autre personne, bloquer ou signaler un comportement inapproprié. <button type="button" className="inline-link" onClick={()=>setLegalTab('privacy')}>Lire la politique de confidentialité</button>.</p></div><span className="safety-tag">SAFE SPACE · 18+</span></section><section className="bottom-cta"><div className="eyebrow">ET SI C'ÉTAIT LE DÉBUT DE QUELQUE CHOSE ?</div><h2>La prochaine conversation<br/><span>est peut-être la bonne.</span></h2><button className="primary-btn big" onClick={launch}>Je me lance <ArrowRight size={18}/></button></section></main><footer><a className="brand" href="#"><span className="brand-mark"><MessageCircle size={17}/></span>jokkoo<span className="brand-dot">.</span></a><span>© {new Date().getFullYear()} Jokkoo (18+). Parle librement, reste respectueux.</span><div><button type="button" onClick={()=>setLegalTab('privacy')}>Confidentialité</button><button type="button" onClick={()=>setLegalTab('terms')}>Conditions</button><a href="#how">À propos</a><button onClick={()=>setAdmin(true)}>Admin</button></div></footer></>:session&&<Chat session={session} onClose={()=>{setChatOpen(false);}} online={online} waiting={waiting} waitingByTheme={waitingByTheme}/>}<AnimatePresence>{admin&&<Admin onClose={()=>setAdmin(false)}/>}{legalTab&&<LegalModal initialTab={legalTab} onClose={()=>setLegalTab(null)}/>}{ageGate&&<AgeGateModal onConfirm={()=>connectChat(true)} onCancel={()=>setAgeGate(false)} onOpenLegal={setLegalTab} busy={ageBusy} error={error}/>}</AnimatePresence></div>;
+  return <div className="app-shell"><div className="ambient ambient-one"/><div className="ambient ambient-two"/><Header online={online} waiting={waiting} onAdmin={()=>setAdmin(true)} onLegal={setLegalTab} theme={theme} onToggleTheme={()=>setTheme(t=>t==='dark'?'light':'dark')}/>{!viewMode?<><main><section className="hero"><div className="hero-copy"><div className="eyebrow">LE HASARD FAIT BIEN LES CHOSES · 18+</div><h1>Une rencontre.<br/><span>Mille possibilités.</span></h1><p className="hero-text">Fais connaissance avec de nouvelles personnes, simplement. Une conversation anonyme à la fois, sans inscription et sans pression.</p><div className="hero-actions"><button className="primary-btn big" onClick={()=>launch('chat')}>Commencer à discuter <ArrowRight size={18}/></button><button className="subtle-btn call-entry-btn" onClick={()=>launch('call')}><Phone size={17}/> Salon d’appel (2 min)</button></div><div className="hero-proof" style={{marginTop:16}}><span className="proof-icon"><ShieldCheck size={16}/></span><span>100% anonyme · 18+<br/><small>Pas de compte à créer</small></span></div>{error&&<p className="error-text">{error}</p>}<div className="hero-live"><span className="live-pulse"/><strong>{online}</strong> en ligne · <strong>{waiting}</strong> disponible(s) pour discuter</div></div><div className="hero-visual"><div className="orbit orbit-a"/><div className="orbit orbit-b"/><div className="orbit-core"><div className="core-glow"/><MessageCircle size={55}/><span>J</span></div><div className="float-card card-a"><span className="float-avatar purple"><Users size={17}/></span><div><strong>Nouvelle rencontre</strong><small>Une connexion inattendue</small></div><span className="float-dot"/></div><div className="float-card card-b"><span className="float-avatar blue"><MessageCircle size={17}/></span><div><strong>Conversation privée</strong><small>Juste vous deux</small></div><span className="float-dot"/></div><div className="spark spark-one">✦</div><div className="spark spark-two">✧</div></div></section><section className="trust-strip"><div><Users/><strong>{online} en ligne · {waiting} dispo</strong><span>statistiques en direct</span></div><div><Zap/><strong>Instantané</strong><span>échanges en temps réel</span></div><div><ShieldCheck/><strong>Adultes (18+)</strong><span>aucun compte nécessaire</span></div></section><section className="features" id="how"><div className="section-heading"><div className="eyebrow">L'EXPÉRIENCE JOKKOO</div><h2>Simple comme <span>bonjour.</span></h2><p>Pas de profil à remplir, pas de long formulaire. Juste une envie de parler.</p></div><div className="feature-grid"><article className="feature-card"><div className="feature-icon purple-bg"><Users/></div><h3>Rencontre aléatoire</h3><p>Le système te connecte automatiquement à une personne disponible.</p></article><article className="feature-card"><div className="feature-icon blue-bg"><MessageCircle/></div><h3>Discussion instantanée</h3><p>Échange des messages en direct dans un espace privé à deux.</p></article><article className="feature-card"><div className="feature-icon pink-bg"><Heart/></div><h3>À toi de décider</h3><p>Si le courant passe, demande à échanger vos contacts avec un accord mutuel.</p></article></div></section><section className="safety" id="safety"><div className="safety-icon"><ShieldCheck size={28}/></div><div><h3>Ta tranquillité compte.</h3><p>Les conversations sont privées et réservées aux adultes (18+). Tu peux quitter à tout moment, passer à une autre personne, bloquer ou signaler un comportement inapproprié. <button type="button" className="inline-link" onClick={()=>setLegalTab('privacy')}>Lire la politique de confidentialité</button>.</p></div><span className="safety-tag">SAFE SPACE · 18+</span></section><section className="bottom-cta"><div className="eyebrow">ET SI C'ÉTAIT LE DÉBUT DE QUELQUE CHOSE ?</div><h2>La prochaine conversation<br/><span>est peut-être la bonne.</span></h2><div className="row-actions" style={{justifyContent:'center'}}><button className="primary-btn big" onClick={()=>launch('chat')}>Je me lance (Texte) <ArrowRight size={18}/></button><button className="subtle-btn call-entry-btn" onClick={()=>launch('call')}><Phone size={17}/> Salon d’appel (2 min)</button></div></section></main><footer><a className="brand" href="#"><span className="brand-mark"><MessageCircle size={17}/></span>jokkoo<span className="brand-dot">.</span></a><span>© {new Date().getFullYear()} Jokkoo (18+). Parle librement, reste respectueux.</span><div><button type="button" onClick={()=>setLegalTab('privacy')}>Confidentialité</button><button type="button" onClick={()=>setLegalTab('terms')}>Conditions</button><a href="#how">À propos</a><button onClick={()=>setAdmin(true)}>Admin</button></div></footer></>:session&&(viewMode==='call'?<CallRoom session={session} onClose={()=>setViewMode(null)} online={online}/>:<Chat session={session} onClose={()=>setViewMode(null)} online={online} waiting={waiting} waitingByTheme={waitingByTheme}/>)}<AnimatePresence>{admin&&<Admin onClose={()=>setAdmin(false)}/>}{legalTab&&<LegalModal initialTab={legalTab} onClose={()=>setLegalTab(null)}/>}{ageGate&&<AgeGateModal onConfirm={()=>connectSession(true, pendingMode)} onCancel={()=>setAgeGate(false)} onOpenLegal={setLegalTab} busy={ageBusy} error={error}/>}</AnimatePresence></div>;
 }
